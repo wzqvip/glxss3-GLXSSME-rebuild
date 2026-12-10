@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.wzqvip.glxsscast.diag.Oplog
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 用 root 直接写面板背光 —— 「深度息屏」用。
@@ -32,6 +34,63 @@ object BacklightIo {
         "/sys/class/backlight/panel0-backlight/brightness",
         "/sys/class/leds/lcd-backlight/brightness",
     )
+
+    /**
+     * 所有背光读写都排在这一个线程上，**按提交顺序**执行。
+     *
+     * 以前「关背光」和「还原背光」各开一个线程：用户在关背光完成前就点屏退出
+     * （第一次 su 要等 Magisk 授权弹窗，很常见），还原先跑完、关背光后写 0，
+     * 手机就一直黑着，直到下次启动 App。
+     */
+    private val io = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BacklightIo").apply { isDaemon = true }
+    }
+
+    /** 每次进入/退出 +1；关背光任务执行前发现代数变了（已退出）就不再写 0 */
+    private val generation = AtomicInteger(0)
+
+    /** 进入深度息屏：读原值 → 记录 → 写 0（异步，排在 [io] 上） */
+    fun enterDeepAsync(ctx: Context) {
+        val app = ctx.applicationContext
+        val gen = generation.incrementAndGet()
+        io.execute {
+            try {
+                if (generation.get() != gen) {
+                    Oplog.log("BLACKOUT", "深度息屏：已退出，跳过关背光")
+                    return@execute
+                }
+                val orig = readRaw()
+                if (orig == null) {
+                    Oplog.log("BLACKOUT", "深度息屏失败：读不到背光（未授权 root？）→ 仅用窗口亮度 0")
+                    return@execute
+                }
+                if (!savePending(app, orig)) return@execute
+                if (generation.get() != gen) {
+                    // su 授权等待期间用户已经退出：不写 0，直接清掉标记
+                    restorePending(app)
+                    Oplog.log("BLACKOUT", "深度息屏：读原值期间已退出，不关背光")
+                    return@execute
+                }
+                val ok = writeRaw(0)
+                Oplog.logf("BLACKOUT", "深度息屏: 背光 %d → 0 ok=%b", orig, ok)
+            } catch (t: Throwable) {
+                Log.w(TAG, "enterDeep failed", t)
+            }
+        }
+    }
+
+    /** 退出深度息屏：排在关背光之后还原（保证不会被随后的「写 0」覆盖） */
+    fun exitDeepAsync(ctx: Context) {
+        val app = ctx.applicationContext
+        generation.incrementAndGet()
+        io.execute { restorePending(app) }
+    }
+
+    /** 进程启动时的崩溃恢复，同样排队执行 */
+    fun restorePendingAsync(ctx: Context) {
+        val app = ctx.applicationContext
+        io.execute { restorePending(app) }
+    }
 
     private const val PREFS = "blackout-root"
     private const val KEY_PENDING = "pending_orig"
@@ -118,23 +177,43 @@ object BacklightIo {
         return false
     }
 
-    /** 写 0 之前记下原值（含节点路径），供退出/崩溃恢复 */
-    fun savePending(ctx: Context, orig: Int) {
-        try {
+    /**
+     * 写 0 之前记下原值（含节点路径），供退出/崩溃恢复。
+     *
+     * - 已有未还原的记录：保留旧记录（那才是用户真正的亮度），不用当前读到的 0 覆盖；
+     * - 读到的原值是 0 且没有旧记录：拒绝（还原时只能还原成 0，等于把屏幕永久关掉）。
+     *
+     * @return 是否可以继续写 0
+     */
+    private fun savePending(ctx: Context, orig: Int): Boolean {
+        return try {
             val p = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             currentPrefs = p
-            p.edit().putInt(KEY_PENDING, orig).apply()
+            val existing = p.getInt(KEY_PENDING, -1)
+            if (existing > 0) {
+                Oplog.logf("BLACKOUT", "已有未还原的背光记录 %d，保留（当前读到 %d）", existing, orig)
+                return true
+            }
+            if (orig <= 0) {
+                Oplog.log("BLACKOUT", "当前背光已是 0 且没有原值记录 → 不做深度息屏（避免还原成 0）")
+                return false
+            }
             // 记下实际用的节点：读一次看哪个能读到
-            for (path in CANDIDATES) {
-                val r = exec("cat $path") ?: continue
+            var path: String? = null
+            for (c in CANDIDATES) {
+                val r = exec("cat $c") ?: continue
                 if (r.first == 0 && r.second.trim().toIntOrNull() != null) {
-                    p.edit().putString(KEY_PATH, path).apply()
+                    path = c
                     break
                 }
             }
+            // 同步落盘：随后就要写 0，进程这时被杀也必须能还原
+            p.edit().putInt(KEY_PENDING, orig).apply { if (path != null) putString(KEY_PATH, path) }.commit()
             Oplog.logf("BLACKOUT", "背光原值 %d 已记录（崩溃后下次启动会自动还原）", orig)
+            true
         } catch (t: Throwable) {
             Log.w(TAG, "savePending failed", t)
+            false
         }
     }
 
@@ -143,12 +222,18 @@ object BacklightIo {
      *
      * 幂等：没有 pending 标记就什么都不做。
      */
-    fun restorePending(ctx: Context) {
+    private fun restorePending(ctx: Context) {
         try {
             val p = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             currentPrefs = p
             val orig = p.getInt(KEY_PENDING, -1)
             if (orig < 0) return
+            if (orig == 0) {
+                // 旧版本可能把 0 记成了原值：还原成 0 没有意义，清掉标记交给系统亮度
+                p.edit().remove(KEY_PENDING).remove(KEY_PATH).apply()
+                Oplog.log("BLACKOUT", "背光记录为 0（无效），已清除")
+                return
+            }
             val ok = writeRaw(orig)
             if (ok) {
                 p.edit().remove(KEY_PENDING).remove(KEY_PATH).apply()

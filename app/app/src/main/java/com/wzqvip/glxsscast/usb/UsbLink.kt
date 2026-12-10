@@ -373,6 +373,43 @@ class UsbLink private constructor(private val ctx: Context) {
     }
 
     /**
+     * 当前连接是否就是 [stale] 那台（或已不在 deviceList）。没有连接时返回 true。
+     * 规则见 [closeIfMatches]。
+     */
+    @Synchronized
+    fun isStale(stale: UsbDevice?): Boolean {
+        val cur = device ?: return true
+        return if (stale != null) cur.deviceId == stale.deviceId else !isDevicePresent(cur)
+    }
+
+    /**
+     * 拔线清理专用：只关闭「属于 [stale] 的那条连接」。
+     *
+     * 清理线程要先停 UVC/HID（最多几秒）才走到这里；这期间如果设备已被重新插上并
+     * 打开了新连接（新的 deviceId），无条件 [close] 会把新连接一起关掉。
+     * - [stale] 非 null：当前设备的 deviceId 与它相同才关；
+     * - [stale] 为 null（广播没带设备）：当前设备已不在 deviceList 才关。
+     *
+     * @return 是否真的关闭了连接
+     */
+    @Synchronized
+    fun closeIfMatches(stale: UsbDevice?): Boolean {
+        val cur = device ?: run {
+            close() // 没有设备但可能残留半开状态：照常收尾
+            return true
+        }
+        if (!isStale(stale)) {
+            Oplog.logf(
+                "CONN", "closeIfMatches: 当前连接 %s(id=%d) 是新连接，保留（stale=%s）",
+                cur.deviceName, cur.deviceId, stale?.deviceId?.toString() ?: "null"
+            )
+            return false
+        }
+        close()
+        return true
+    }
+
+    /**
      * 安全关闭：所有 release/close 都吞异常并记日志。
      *
      * 以前 `releaseInterface` 在设备已拔出时会抛（主线程 BroadcastReceiver 里就是闪退），

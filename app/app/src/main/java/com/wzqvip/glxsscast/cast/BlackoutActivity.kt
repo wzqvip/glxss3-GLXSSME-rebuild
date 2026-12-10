@@ -135,16 +135,8 @@ class BlackoutActivity : Activity() {
             ui.postDelayed(watchdog, 2000)
 
             if (deep) {
-                Thread({
-                    val orig = BacklightIo.readRaw()
-                    if (orig == null) {
-                        Oplog.log("BLACKOUT", "深度息屏失败：读不到背光（未授权 root？）→ 仅用窗口亮度 0")
-                        return@Thread
-                    }
-                    BacklightIo.savePending(this, orig)
-                    val ok = BacklightIo.writeRaw(0)
-                    Oplog.logf("BLACKOUT", "深度息屏: 背光 %d → 0 ok=%b", orig, ok)
-                }, "BlackoutBacklightOff").apply { isDaemon = true }.start()
+                // 关背光与退出时的还原排在同一个线程上按顺序执行（见 BacklightIo）
+                BacklightIo.enterDeepAsync(this)
             }
 
             Oplog.logf(
@@ -188,8 +180,7 @@ class BlackoutActivity : Activity() {
         } catch (ignored: Throwable) {
         }
         if (deep) {
-            Thread({ BacklightIo.restorePending(this) }, "BlackoutBacklightOn")
-                .apply { isDaemon = true }.start()
+            BacklightIo.exitDeepAsync(this)
         }
         CastService.setBlackout(false)
         Oplog.logf("BLACKOUT", "退出息屏 frames=%d", CastService.frames)

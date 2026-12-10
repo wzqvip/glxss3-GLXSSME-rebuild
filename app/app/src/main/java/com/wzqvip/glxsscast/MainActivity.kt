@@ -428,42 +428,80 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 Oplog.logf("CAST", "detach: stop cast 异常 %s", t.javaClass.simpleName)
             }
-            if (!detachCleanupRunning.compareAndSet(false, true)) return
-            Thread({
-                try {
-                    try {
-                        activeUvc?.stop()
-                        activeUvc?.close()
-                    } catch (t: Throwable) {
-                        Oplog.logf(
-                            "UVC", "detach: uvc stop/close 异常 %s: %s",
-                            t.javaClass.simpleName, t.message
-                        )
-                    }
-                    try {
-                        hidSensor?.stop()
-                    } catch (t: Throwable) {
-                        Oplog.logf(
-                            "HID", "detach: hid stop 异常 %s: %s",
-                            t.javaClass.simpleName, t.message
-                        )
-                    }
-                    try {
-                        usb.close()
-                    } catch (t: Throwable) {
-                        Oplog.logf(
-                            "CONN", "detach: usb.close 异常 %s: %s",
-                            t.javaClass.simpleName, t.message
-                        )
-                    }
-                    Oplog.log("CONN", "detach cleanup done")
-                } finally {
-                    detachCleanupRunning.set(false)
-                }
-            }, "UsbDetach").apply { isDaemon = true }.start()
+            cleanupUsbAsync(dev, force = false)
         } catch (t: Throwable) {
             reportInternalError("handleUsbDetach", t)
         }
+    }
+
+    /**
+     * 停 UVC / HID 并关 USB（后台线程，主线程不阻塞）。拔线和「断开」按钮共用。
+     *
+     * 竞态处理：
+     * - 清理期间 [detachCleanupRunning]=true，所有打开路径（[openGated]）都会等它结束，
+     *   不会在「旧 UVC/HID 还没停完」时就打开新连接；
+     * - 关 USB 时持 [usbMutex]，并且 [force]=false（拔线）只关属于 [dev] 的旧连接
+     *   （[UsbLink.closeIfMatches]）—— 万一新连接已经建好，不会被误关。
+     * - HID 只 stop 不改 prefs.hidEnabled：重连成功后 [applyPersistedDeviceSettings] 会自动重启。
+     */
+    private fun cleanupUsbAsync(dev: UsbDevice?, force: Boolean) {
+        if (!detachCleanupRunning.compareAndSet(false, true)) return
+        Thread({
+            try {
+                // 拔下的不是当前连接的那台（例如引导设备 03E7 消失，而 2E09 已经连着）：
+                // 什么都不停，否则会把正在用的 UVC/HID 停掉却不触发重连。
+                if (!force && !usb.isStale(dev)) {
+                    Oplog.logf("CONN", "cleanup: 拔下的 %s 不是当前连接，跳过", dev?.deviceName ?: "null")
+                    return@Thread
+                }
+                try {
+                    activeUvc?.stop()
+                    activeUvc?.close()
+                } catch (t: Throwable) {
+                    Oplog.logf(
+                        "UVC", "cleanup: uvc stop/close 异常 %s: %s",
+                        t.javaClass.simpleName, t.message
+                    )
+                }
+                try {
+                    hidSensor?.stop()
+                } catch (t: Throwable) {
+                    Oplog.logf(
+                        "HID", "cleanup: hid stop 异常 %s: %s",
+                        t.javaClass.simpleName, t.message
+                    )
+                }
+                runOnUiThread { hidOn = false }
+                try {
+                    val closed = kotlinx.coroutines.runBlocking {
+                        usbMutex.withLock { if (force) { usb.close(); true } else usb.closeIfMatches(dev) }
+                    }
+                    Oplog.logf("CONN", "cleanup: usb close force=%b closed=%b", force, closed)
+                } catch (t: Throwable) {
+                    Oplog.logf(
+                        "CONN", "cleanup: usb.close 异常 %s: %s",
+                        t.javaClass.simpleName, t.message
+                    )
+                }
+                Oplog.log("CONN", "usb cleanup done")
+            } finally {
+                detachCleanupRunning.set(false)
+            }
+        }, "UsbCleanup").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 所有「打开 USB」的统一入口：先等正在进行的拔线/断开清理结束（最多 6 s），
+     * 再在 [usbMutex] 下 open。避免清理线程把刚打开的新连接关掉。
+     */
+    private suspend fun openGated(dev: UsbDevice): Boolean {
+        var waited = 0L
+        while (detachCleanupRunning.get() && waited < 6000) {
+            delay(50)
+            waited += 50
+        }
+        if (waited > 0) Oplog.logf("CONN", "open 等清理结束 %d ms", waited)
+        return usbMutex.withLock { usb.open(dev) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -542,6 +580,9 @@ class MainActivity : ComponentActivity() {
         }
 
         startAutoReconnectLoop()
+        // 进程里 USB 已经连着（Activity 被销毁后重新打开，CastService 让进程活着）：
+        // 重连循环看到 isOpen 不会再走「连接成功」分支，这里按偏好恢复 HID/自动亮度。
+        if (usb.isOpen) applyPersistedDeviceSettings()
         setContent { App() }
         // 实验/自动化脚本用：`am start ... --es cmd cast` 这类命令在 onCreate 后延迟执行
         window.decorView.postDelayed({
@@ -706,6 +747,22 @@ class MainActivity : ComponentActivity() {
         }
         usbPollJob?.cancel()
         usbPollJob = null
+        // HID 轮询线程的回调指向本 Activity：Activity 真被销毁（返回键/系统回收）后
+        // 继续跑只会泄漏本实例，新实例再启动一个就成了两个线程同时轮询。
+        // 这里停掉（不改 prefs.hidEnabled），新实例的 onCreate 会按偏好重新启动。
+        // stop() 会 join 最多 1.2 s，放后台线程，不卡 onDestroy。
+        hidSensor?.let { s ->
+            s.onReport = null
+            s.onEvent = null
+            hidSensor = null
+            Thread({
+                try {
+                    s.stop()
+                } catch (t: Throwable) {
+                    Oplog.logf("HID", "onDestroy stop 异常 %s", t.javaClass.simpleName)
+                }
+            }, "HidStopOnDestroy").apply { isDaemon = true }.start()
+        }
         // 录像要在进程里收尾，否则 muxer 的 mp4 索引写不完
         try {
             if (com.wzqvip.glxsscast.cast.CastService.frameTap === recorder) {
@@ -1015,7 +1072,7 @@ class MainActivity : ComponentActivity() {
                     } else {
                         val opened = try {
                             withContext(Dispatchers.IO) {
-                                usbMutex.withLock { usb.open(d) }
+                                openGated(d)
                             }
                         } catch (t: Throwable) {
                             Oplog.logf(
@@ -1129,7 +1186,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val ok = try {
                     withContext(Dispatchers.IO) {
-                        usbMutex.withLock { usb.open(dev) }
+                        openGated(dev)
                     }
                 } catch (t: Throwable) {
                     Oplog.logf(
@@ -1215,7 +1272,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val ok = try {
                         withContext(Dispatchers.IO) {
-                            usbMutex.withLock { usb.open(dev) }
+                            openGated(dev)
                         }
                     } catch (t: Throwable) {
                         Oplog.logf(
@@ -1255,7 +1312,7 @@ class MainActivity : ComponentActivity() {
             val dev = usb.findDevice() ?: return
             if (!usb.hasPermission(dev)) return
             val ok = try {
-                withContext(Dispatchers.IO) { usbMutex.withLock { usb.open(dev) } }
+                withContext(Dispatchers.IO) { openGated(dev) }
             } catch (t: Throwable) {
                 Oplog.logf(
                     "CONN", "tryOpenFound 异常 %s: %s", t.javaClass.simpleName, t.message
@@ -1553,7 +1610,7 @@ class MainActivity : ComponentActivity() {
                     // 单 owner：UVC 复用 UsbLink 的连接（不再 open(dev, null) 拿第二个 fd）
                     if (!usb.isOpen) {
                         val opened = try {
-                            usbMutex.withLock { usb.open(dev) }
+                            openGated(dev)
                         } catch (t: Throwable) {
                             Oplog.logf(
                                 "UVC", "open 异常 %s: %s", t.javaClass.simpleName, t.message
@@ -2318,9 +2375,17 @@ class MainActivity : ComponentActivity() {
                         ) { Text("连接眼镜") }
                         Button(
                             onClick = {
-                                usb.close()
                                 reconnectPaused = true
                                 status = "已断开（自动重连暂停；插拔或点「连接眼镜」恢复）"
+                                // 先停投屏，再在后台停 UVC/HID 并关 USB：以前这里直接在主线程
+                                // usb.close()，HID/UVC 线程不停（HID 之后再也起不来），
+                                // 而且 close 要等正在发的 1 MB 帧（最长 5 s）→ 主线程卡顿。
+                                try {
+                                    if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
+                                } catch (t: Throwable) {
+                                    Oplog.logf("CAST", "断开: stop cast 异常 %s", t.javaClass.simpleName)
+                                }
+                                cleanupUsbAsync(null, force = true)
                             },
                             modifier = Modifier.weight(1f)
                         ) { Text("断开") }

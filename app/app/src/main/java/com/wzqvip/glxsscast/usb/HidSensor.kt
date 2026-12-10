@@ -145,13 +145,15 @@ class HidSensor(private val link: UsbLink) {
     /** 按键事件回调（HID 线程） */
     @Volatile var onEvent: ((Event) -> Unit)? = null
 
-    private var thread: Thread? = null
+    @Volatile private var thread: Thread? = null
     private var prevStatus = -1
     private var repeat = 0
     private var longFired = false
 
     fun start(want: Mode = mode): Boolean {
-        if (running) return true
+        // 只有线程真的活着才算「已在运行」：轮询线程会在 USB 连接关闭后自行退出，
+        // 以前退出时不复位 running，之后 start() 永远直接返回 true，HID 就再也起不来。
+        if (running && thread?.isAlive == true) return true
         if (!link.isOpen) {
             lastError = "USB 未连接"
             return false
@@ -183,10 +185,11 @@ class HidSensor(private val link: UsbLink) {
         failCount = 0
         lastError = ""
         Oplog.logf("HID", "start mode=%s", mode.name)
-        thread = Thread({ if (mode == Mode.POLL) pollLoop() else interruptLoop() }, "HidSensor").also {
-            it.isDaemon = true
-            it.start()
-        }
+        // 先登记再启动：线程用「thread === 自己」判断是否仍是当前轮询线程，
+        // stop()+start() 交错时旧线程会自行退出，不会出现两个线程同时轮询。
+        val t = Thread({ runLoop() }, "HidSensor").also { it.isDaemon = true }
+        thread = t
+        t.start()
         return true
     }
 
@@ -203,11 +206,27 @@ class HidSensor(private val link: UsbLink) {
         Oplog.logf("HID", "stop polls=%d fails=%d events=%d", pollCount, failCount, eventCount)
     }
 
+    /** 本线程是否仍是当前的轮询线程（stop/重启后旧线程据此退出） */
+    private fun isCurrent(): Boolean = running && thread === Thread.currentThread()
+
+    private fun runLoop() {
+        try {
+            if (mode == Mode.POLL) pollLoop() else interruptLoop()
+        } finally {
+            // 线程因连接关闭/异常自行退出时把 running 归位，下次 start() 才能重启
+            if (thread === Thread.currentThread()) {
+                running = false
+                thread = null
+                Oplog.log("HID", "reader thread exit → running=false")
+            }
+        }
+    }
+
     // ---------------- 轮询 ----------------
 
     private fun pollLoop() {
         var failStreak = 0
-        while (running) {
+        while (isCurrent()) {
             // HID 线程上任何未捕获异常都会被杀进程（0.1.5 起被 Oplog 兜住），
             // 但线程死了会表现为「传感器不动」且没有现场 —— 每轮整体兜一层。
             try {
@@ -299,7 +318,7 @@ class HidSensor(private val link: UsbLink) {
         }
         val buf = ByteArray(64)
         Oplog.logf("HID", "interrupt read ep=0x%02x", ep.address)
-        while (running) {
+        while (isCurrent()) {
             try {
                 val n = try {
                     link.readInterrupt(ep, buf, 500)

@@ -25,9 +25,12 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
+        <!-- configChanges：转屏/深色模式/分屏等不重建 Activity（Compose 自己会按新配置重组）。
+             以前一转屏就整页重建：录像被 onDestroy 停掉，HID 轮询线程留在旧实例上没人管。 -->
         <activity
             android:name=".MainActivity"
             android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
