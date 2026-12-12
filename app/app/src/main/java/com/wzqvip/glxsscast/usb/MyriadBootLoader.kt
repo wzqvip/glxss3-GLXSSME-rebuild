@@ -73,25 +73,31 @@ object MyriadBootLoader {
         return null
     }
 
-    /** 解密尾部 512 KiB；返回要发送的完整镜像（长度不变，尾部不足补 0） */
+    /**
+     * 解密尾部 512 KiB；返回要发送的完整镜像（长度不变）。
+     *
+     * 解密失败直接抛 [IllegalStateException]：以前失败时把**未解密**的镜像原样返回并照常
+     * 灌写，设备只会拿到一段乱码、启动失败，用户看到的却是「固件已发送」。
+     */
     fun prepareImage(img: ByteArray): ByteArray {
         val out = img.copyOf()
         // 加密尾 = 文件末尾 0x80000 字节（1.9.1 是 0x0F4590，1.7.4 是 0x0F3AF0 —— 用 size 推算，别写死）
         val start = maxOf(0, out.size - ENC_LEN)
         val len = minOf(ENC_LEN, out.size - start)
-        if (len <= 0) return out
-        return try {
+        check(len > 0 && len % 16 == 0) { "固件加密段长度异常: $len（镜像 ${out.size} B）" }
+        val plain = try {
             val cipher = Cipher.getInstance("AES/ECB/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(AES_KEY, "AES"))
-            val plain = cipher.doFinal(out, start, len)
-            System.arraycopy(plain, 0, out, start, plain.size)
-            // 保留完整 0x80000 字节（含 PKCS#7 填充字节），总长 = 0x174590
-            Log.i(TAG, "decrypted tail: cipher=$len plain=${plain.size}")
-            out
+            cipher.doFinal(out, start, len)
         } catch (e: Exception) {
             Log.e(TAG, "decrypt failed", e)
-            out
+            throw IllegalStateException("固件尾部解密失败: ${e.javaClass.simpleName}: ${e.message}", e)
         }
+        check(plain.size == len) { "固件解密长度不符: ${plain.size} != $len" }
+        System.arraycopy(plain, 0, out, start, plain.size)
+        // 保留完整 0x80000 字节（含 PKCS#7 填充字节），总长 = 0x174590
+        Log.i(TAG, "decrypted tail: cipher=$len plain=${plain.size}")
+        return out
     }
 
     fun flash(
@@ -191,7 +197,9 @@ object MyriadBootLoader {
                         Oplog.logf("BOOT", "bulkTransfer threw %s", t.javaClass.simpleName)
                         -1
                     }
-                    if (sent < 0) {
+                    // bulkTransfer 返回 0（没写进任何字节）也当失败重试：
+                    // 以前只处理 <0，返回 0 时 off 不前进，会无限循环卡住灌写线程。
+                    if (sent <= 0) {
                         retry++
                         Log.w(TAG, "bulk fail off=$off retry=$retry")
                         Oplog.logf("BOOT", "bulk fail off=%d retry=%d", off, retry)

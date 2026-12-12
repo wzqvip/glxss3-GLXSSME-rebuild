@@ -25,7 +25,7 @@ import kotlin.math.max
 /**
  * 录像等旁路消费者：每帧解码完成后额外回调一次。
  *
- * 在 UVC 收流线程上调用（Bitmap 是 A/B 双缓冲复用的，下一帧会被覆盖）
+ * 在 UVC 收流线程上调用（Bitmap 是轮转复用的，几帧后会被覆盖）
  * 实现必须快速返回，需要保留请自行拷贝像素。
  */
 fun interface UvcFrameTap {
@@ -81,6 +81,8 @@ class UvcCamera(private val ctx: Context) {
         private const val TAG = "UvcCamera"
 
         /** 目标分辨率（厂商日志实测） */
+        /** 解码输出 Bitmap 的轮转张数（见 bmpPool） */
+        private const val BITMAP_POOL = 3
         const val TARGET_W = 640
         const val TARGET_H = 480
 
@@ -268,10 +270,16 @@ class UvcCamera(private val ctx: Context) {
     /** fps 进 oplog 的节流计数（每 5 秒一条） */
     private var fpsLogTick = 0
 
-    // 双缓冲：每帧不再新建 Bitmap（createBitmap 每帧 1.2MB 分配 + 拷贝）
-    private var bmpA: Bitmap? = null
-    private var bmpB: Bitmap? = null
-    private var useA = true
+    // 复用缓冲：每帧不再新建 Bitmap（createBitmap 每帧 1.2MB 分配 + 拷贝）
+    /**
+     * 解码输出的复用 Bitmap，[BITMAP_POOL] 张轮转。
+     *
+     * 交出去的 Bitmap 会被预览（主线程异步 setImageBitmap）和拍照继续使用；
+     * 以前只有 A/B 两张，主线程稍慢一点就会在绘制/压 PNG 时被下一帧覆盖（撕裂）。
+     * 写像素时持有该 Bitmap 的锁，[saveSnapshot] 在同一把锁下先复制再压缩。
+     */
+    private val bmpPool = arrayOfNulls<Bitmap>(BITMAP_POOL)
+    private var bmpIdx = 0
 
     val isOpen: Boolean get() = conn != null
     val isRunning: Boolean get() = running
@@ -599,8 +607,7 @@ class UvcCamera(private val ctx: Context) {
         invalidReported = false
         lastHdrLen = -1
         lastHdrInfo = -1
-        bmpA = null
-        bmpB = null
+        bmpPool.fill(null)
         lastBitmap = null
         selectedOption = StreamOption(
             formatName = f.name,
@@ -1411,22 +1418,23 @@ class UvcCamera(private val ctx: Context) {
     private var argb = IntArray(0)
 
     /**
-     * 把 `argb` 交给一张**复用**的 Bitmap（A/B 双缓冲）。
+     * 把 `argb` 交给一张**复用**的 Bitmap（[BITMAP_POOL] 张轮转）。
      *
      * 以前每帧 `Bitmap.createBitmap(argb, ...)` 都要新分配 1.2 MB 再拷贝一次，
-     * 20 fps 就是 ~24 MB/s 的分配压力。改成双缓冲后每帧零分配。
+     * 20 fps 就是 ~24 MB/s 的分配压力。改成轮转复用后每帧零分配。
      *
      * 注意：帧率瓶颈不在解码——原厂 libuvc 的回调间隔实测也是 ~50 ms（≈20 fps），
      * 说明设备本身就按 20 fps 出流（probe 报的 30 fps 是上限），所以两条路都是 20 fps。
      */
     private fun bitmapOf(w: Int, h: Int): Bitmap {
-        var b = if (useA) bmpA else bmpB
+        val i = bmpIdx
+        var b = bmpPool[i]
         if (b == null || b.width != w || b.height != h) {
             b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            if (useA) bmpA = b else bmpB = b
+            bmpPool[i] = b
         }
-        b.setPixels(argb, 0, w, 0, 0, w, h)
-        useA = !useA
+        synchronized(b) { b.setPixels(argb, 0, w, 0, 0, w, h) }
+        bmpIdx = (i + 1) % BITMAP_POOL
         return b
     }
 
@@ -1470,7 +1478,14 @@ class UvcCamera(private val ctx: Context) {
      * `Android/data/<pkg>/files/Pictures/uvc/uvc_yyyyMMdd_HHmmss.png`
      */
     fun saveSnapshot(): File? {
-        val bmp = lastBitmap ?: return null
+        val live = lastBitmap ?: return null
+        // 先在像素锁下复制一份：压 PNG 要几十毫秒，期间读线程会继续往复用 Bitmap 里写
+        val bmp = try {
+            synchronized(live) { live.copy(Bitmap.Config.ARGB_8888, false) }
+        } catch (t: Throwable) {
+            Log.e(TAG, "snapshot copy failed", t)
+            null
+        } ?: return null
         val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "uvc")
         if (!dir.exists() && !dir.mkdirs()) {
             Log.e(TAG, "cannot create $dir")
@@ -1485,6 +1500,8 @@ class UvcCamera(private val ctx: Context) {
         } catch (t: Throwable) {
             Log.e(TAG, "saveSnapshot failed", t)
             null
+        } finally {
+            bmp.recycle()
         }
     }
 
@@ -1592,8 +1609,7 @@ class UvcCamera(private val ctx: Context) {
         sharedConn = false
         altSelected = false
         lastBitmap = null
-        bmpA = null
-        bmpB = null
+        bmpPool.fill(null)
         running = false
         optionList = emptyList()
         parsedFormats = emptyList()

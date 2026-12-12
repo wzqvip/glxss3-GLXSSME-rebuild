@@ -98,6 +98,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /** 内部转发（[com.wzqvip.glxsscast.diag.DebugReceiver]）携带的令牌 extra 名 */
+        const val EXTRA_DEBUG_TOKEN = "debug_token"
+
+        /** 进程内随机令牌：外部 App 拿不到，所以带它的调试 intent 一定来自本进程 */
+        val DEBUG_TOKEN: String = java.util.UUID.randomUUID().toString()
+    }
+
     private lateinit var usb: UsbLink
     private lateinit var prefs: Prefs
 
@@ -171,6 +179,7 @@ class MainActivity : ComponentActivity() {
 
     // ---- 崩溃现场 ----
     private var crashInfo by mutableStateOf("")
+    private var debugIntents by mutableStateOf(false)
     private var crashDialog by mutableStateOf(false)
     private var crashText by mutableStateOf("")
 
@@ -522,6 +531,7 @@ class MainActivity : ComponentActivity() {
         uvcFlip180 = prefs.uvcFlip180
         autoBrightness = prefs.autoBrightness
         autoReconnect = prefs.autoReconnect
+        debugIntents = prefs.debugIntents
         hidClickAction = HidAction.from(prefs.hidClickAction)
         hidLongAction = HidAction.from(prefs.hidLongAction)
         hidMode = if (prefs.hidMode == "interrupt") HidSensor.Mode.INTERRUPT else HidSensor.Mode.POLL
@@ -561,7 +571,9 @@ class MainActivity : ComponentActivity() {
         try {
             androidx.core.content.ContextCompat.registerReceiver(
                 this, permissionReceiver, IntentFilter(UsbLink.ACTION_PERMISSION),
-                androidx.core.content.ContextCompat.RECEIVER_EXPORTED
+                // 自定义 action：只接收本 App 的 PendingIntent（系统以本 App 身份投递），
+                // 不让其它 App 伪造「USB 权限已授予」广播
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
             )
         } catch (t: Throwable) {
             reportInternalError("registerReceiver(permission)", t)
@@ -615,7 +627,15 @@ class MainActivity : ComponentActivity() {
     private fun handleDebugIntent(intent: Intent?) {
         try {
             val cmd = intent?.getStringExtra("cmd") ?: return
-            Oplog.logf("DEBUG", "intent cmd=%s", cmd)
+            // MainActivity 是 exported 的：任何 App 都能带 cmd 启动它（开始录像、改偏好、
+            // 推帧……）。只接受本进程转发（带令牌）或用户手动打开开关后的命令。
+            val internal = intent.getStringExtra(EXTRA_DEBUG_TOKEN) == DEBUG_TOKEN
+            if (!internal && !prefs.debugIntents) {
+                Oplog.logf("DEBUG", "拒绝外部调试命令 cmd=%s（未开启「允许 adb 调试命令」）", cmd)
+                status = "已忽略外部调试命令「$cmd」（页面底部可开启「允许 adb 调试命令」）"
+                return
+            }
+            Oplog.logf("DEBUG", "intent cmd=%s internal=%b", cmd, internal)
             when (cmd) {
                 "cast" -> {
                     if (com.wzqvip.glxsscast.cast.CastService.running) {
@@ -3100,6 +3120,29 @@ class MainActivity : ComponentActivity() {
                             stressInfo,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
+                        )
+                    }
+
+                    HorizontalDivider()
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "允许 adb 调试命令（am start --es cmd …）",
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = debugIntents,
+                            onCheckedChange = {
+                                debugIntents = it
+                                prefs.debugIntents = it
+                                status = if (it) {
+                                    "已允许外部调试命令（其它 App 也能触发，用完请关掉）"
+                                } else {
+                                    "已关闭外部调试命令"
+                                }
+                            }
                         )
                     }
 

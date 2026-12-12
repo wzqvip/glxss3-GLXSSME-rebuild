@@ -226,6 +226,8 @@ class CastService : Service() {
     private var lastFrameAt = 0L
     private var frameSeq = 0L
     private var sendFailStreak = 0
+    /** 投屏概况进 oplog 的节流计数（每 10 s 一条） */
+    private var fpsLogTick = 0
     @Volatile private var stopScheduled = false
 
     /** USB DETACHED 清理只跑一次（Activity 的 receiver 也会通知停止，避免重复收尾） */
@@ -395,6 +397,13 @@ class CastService : Service() {
                         return START_NOT_STICKY
                     }
                     if (data != null) startCasting(code, data) else lastError = "缺少投影授权数据"
+                    if (!running) {
+                        // 启动失败（USB 没连上 / MediaProjection 拿不到 / 管线创建失败…）：
+                        // 以前直接 return，服务留在前台、通知一直挂着却没在投屏。
+                        Oplog.logf("CAST", "start 失败 → 撤销前台服务: %s", lastError)
+                        stopCasting()
+                        stopSelf()
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -628,6 +637,11 @@ class CastService : Service() {
         } catch (t: Throwable) {
             Oplog.logf("CAST", "registerCallback 异常 %s", t.javaClass.simpleName)
             lastError = "投屏授权回调注册失败: ${t.javaClass.simpleName}"
+            // 已经拿到的 MediaProjection 必须释放，否则系统的「正在投屏」状态会一直挂着
+            try {
+                mp.stop()
+            } catch (_: Throwable) {
+            }
             return
         }
         projection = mp
@@ -888,10 +902,13 @@ class CastService : Service() {
                 false
             }
             val dt = SystemClock.elapsedRealtime() - t0
-            Oplog.logf(
-                "LCD_FRAME", "seq=%d size=%d ms=%d ok=%b streak=%d",
-                seq, fb.size, dt, ok, if (ok) 0 else sendFailStreak + 1
-            )
+            // 逐帧日志已由 UsbLink 的 LCD_TX 限流记录；这里只记失败帧
+            if (!ok) {
+                Oplog.logf(
+                    "LCD_FRAME", "seq=%d size=%d ms=%d ok=false streak=%d",
+                    seq, fb.size, dt, sendFailStreak + 1
+                )
+            }
             if (ok) {
                 sendFailStreak = 0
                 frames++
@@ -900,6 +917,13 @@ class CastService : Service() {
                 if (now - windowStart >= 1000) {
                     fps = countWindow * 1000f / (now - windowStart)
                     Log.i(TAG, "fps=$fps frames=$frames capture=${captureW}x${captureH} mode=$fillMode")
+                    // 每 10 s 一条投屏概况进 oplog（替代原来的逐帧 LCD_FRAME）
+                    if (++fpsLogTick % 10 == 1) {
+                        Oplog.logf(
+                            "CAST", "fps=%.1f frames=%d capture=%dx%d mode=%d",
+                            fps, frames, captureW, captureH, fillMode
+                        )
+                    }
                     countWindow = 0
                     windowStart = now
                 }

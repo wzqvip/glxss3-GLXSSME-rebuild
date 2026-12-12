@@ -42,6 +42,11 @@ class UsbLink private constructor(private val ctx: Context) {
         /** 连续多少帧发送失败就认定链路/固件异常（上层停流 + crash 快照） */
         const val FAIL_LIMIT = 3
 
+        /** 正常发帧每隔多久进一次 oplog */
+        private const val TX_LOG_INTERVAL_MS = 1000L
+        /** 超过这个耗时的帧单独记一条（正常约 30 ms） */
+        private const val SLOW_FRAME_MS = 200
+
         // 进程内共享同一个连接（Activity 与 CastService 共用）
         @Volatile private var shared: UsbLink? = null
         fun get(context: Context): UsbLink =
@@ -75,6 +80,10 @@ class UsbLink private constructor(private val ctx: Context) {
     @Volatile var failStreak: Int = 0; private set
     @Volatile var lastSendOk: Boolean = true; private set
     @Volatile var failTotal: Long = 0; private set
+
+    // LCD_TX 日志限流（见 sendFrame）
+    @Volatile private var lastTxLogAt = 0L
+    @Volatile private var txSinceLog = 0
 
     /** 找 GLXSS3（优先精确匹配 VID/PID）；USB 服务异常时返回 null，不抛 */
     fun findDevice(): UsbDevice? = try {
@@ -301,10 +310,18 @@ class UsbLink private constructor(private val ctx: Context) {
             failTotal++
             failStreak++
         }
-        Oplog.logf(
-            "LCD_TX", "seq=%d size=%d sent=%d rc=%s ms=%d streak=%d",
-            seq, frame.size, total, if (ok) "OK" else "FAIL", dt, failStreak
-        )
+        // 限流：投屏 25 fps 时每帧一条会占满 600 条的环形日志（只剩 ~12 s 历史），
+        // 崩溃快照里全是发帧记录。失败/慢帧每条都记；正常帧每秒最多一条（带期间帧数）。
+        val now = SystemClock.elapsedRealtime()
+        txSinceLog++
+        if (!ok || dt >= SLOW_FRAME_MS || now - lastTxLogAt >= TX_LOG_INTERVAL_MS) {
+            Oplog.logf(
+                "LCD_TX", "seq=%d size=%d sent=%d rc=%s ms=%d streak=%d frames_since_log=%d",
+                seq, frame.size, total, if (ok) "OK" else "FAIL", dt, failStreak, txSinceLog
+            )
+            lastTxLogAt = now
+            txSinceLog = 0
+        }
         if (!ok && failStreak == FAIL_LIMIT) {
             Oplog.dumpCrash("lcd_send_fail(consecutive=$failStreak,seq=$seq,rc_=${n})")
         }

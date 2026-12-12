@@ -143,6 +143,10 @@ android.largeIcon = BITMAP 120×120
 
 页面「抓一帧 PNG」或命令行：
 
+> 命令行方式需要先在 App 页面底部打开「允许 adb 调试命令」（默认关闭：
+> MainActivity 对外可见，不开关的话任何 App 都能带 `--es cmd` 触发这些命令）。
+> 用完建议关掉。
+
 ```powershell
 # 造一条右转 500 m 的导航帧 → 渲染 → 存 PNG
 adb shell am start -n com.wzqvip.glxsscast/.MainActivity `

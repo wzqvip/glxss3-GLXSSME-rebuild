@@ -188,6 +188,9 @@ class DebugReceiver : BroadcastReceiver() {
                     val i = Intent(app, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         putExtra("cmd", cmd)
+                        // 本接收器 exported=false，只有本进程/root 能调到：带上进程内令牌，
+                        // 不受「允许 adb 调试命令」开关限制
+                        putExtra(MainActivity.EXTRA_DEBUG_TOKEN, MainActivity.DEBUG_TOKEN)
                     }
                     app.startActivity(i)
                 }

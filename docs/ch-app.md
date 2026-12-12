@@ -241,6 +241,10 @@ adb install -r app\app\build\outputs\apk\debug\app-debug.apk
 adb shell am start -n com.wzqvip.glxsscast/.MainActivity
 ```
 
+> 带 `--es cmd <命令>` 的 `am start` 调试命令默认被忽略，需要先在页面底部打开
+> 「允许 adb 调试命令」。经 `diag.DebugReceiver`（root shell `am broadcast`）转发的命令
+> 带进程内令牌，不受这个开关限制。
+
 运行前检查：
 
 | 项 | 要求 |

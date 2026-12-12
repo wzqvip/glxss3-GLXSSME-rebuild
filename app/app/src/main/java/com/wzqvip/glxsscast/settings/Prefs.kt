@@ -51,6 +51,7 @@ class Prefs private constructor(ctx: Context) {
         private const val KEY_NAV_IP = "nav_host"
         private const val KEY_NAV_PORT = "nav_udp_port"
         private const val KEY_NAV_SEND = "nav_send"
+        private const val KEY_DEBUG_INTENTS = "debug_intents"
         private const val KEY_NAV_DIRECT = "nav_direct"
 
         /** 导航 HUD 默认目标：Pi Zero 2 W 的 Wi-Fi 地址。 */
@@ -217,4 +218,14 @@ class Prefs private constructor(ctx: Context) {
     var navSend: Boolean
         get() = sp.getBoolean(KEY_NAV_SEND, false)
         set(v) { sp.edit().putBoolean(KEY_NAV_SEND, v).apply() }
+
+    /**
+     * 是否接受 `adb shell am start ... --es cmd <命令>` 这类调试命令。
+     *
+     * MainActivity 是 exported 的（桌面图标要用），任何 App 都能带着 `cmd` extra 启动它；
+     * 默认关闭，只在需要做自动化实验时由用户在页面底部手动打开。
+     */
+    var debugIntents: Boolean
+        get() = sp.getBoolean(KEY_DEBUG_INTENTS, false)
+        set(v) { sp.edit().putBoolean(KEY_DEBUG_INTENTS, v).apply() }
 }
