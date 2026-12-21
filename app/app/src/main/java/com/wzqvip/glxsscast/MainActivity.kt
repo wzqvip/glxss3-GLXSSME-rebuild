@@ -2612,7 +2612,11 @@ class MainActivity : ComponentActivity() {
                         // 录像 / 压力测试要直接挂到这台相机上（预览监听器不受影响）
                         DisposableEffect(cam) {
                             activeUvc = cam
+                            com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = cam
                             onDispose {
+                                if (com.wzqvip.glxsscast.diag.ExpHarness.uiCamera === cam) {
+                                    com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = null
+                                }
                                 // 摄像头没了还在录 = 后面全是空帧：顺手停掉并存到相册
                                 if (recorder.isRecording && recorder.source == RecordSource.UVC) {
                                     runCatching { stopRecording() }

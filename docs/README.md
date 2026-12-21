@@ -28,6 +28,7 @@
 | [firmware-extraction.md](firmware-extraction.md) | 固件是否可从设备回读、enkey/AES 复算、版本确认 | "为什么没有固件可 dump"的完整论证 |
 | [vendor-flash-capture.md](vendor-flash-capture.md) | 原厂刷机 1490 包序列、payload 精确组成、-206 根因 | 刷写协议与生命周期坑的证据 |
 | [device-recovery.md](device-recovery.md) | 三态判定、卡死态证据、恢复 SOP、代码修复 | 运维手册 + 故障反证 |
+| [vendor-camera-pipeline.md](vendor-camera-pipeline.md) | 原厂亮亮拍：眼镜 HUD、GPU 录像管线、FOV 三档（setFov 反汇编） | 摄像头性能与缩放的参考实现 |
 | [uvc-camera-plan.md](uvc-camera-plan.md) | 摄像头四种方案（A/B/C/D）对比、厂商 .so 绑定细节 | 技术选型记录，避免重走弯路 |
 | [apk-versions.md](apk-versions.md) | 1.8.4 / 2.3.7 / 社区版对比、1.7.4 固件、UVC 档位表 | 版本考古与第二份固件 |
 | [open-questions.md](open-questions.md) | 仍未验证的项 + 验证方法 | 给后来者的待办清单 |

@@ -607,6 +607,11 @@ class UvcCamera(private val ctx: Context) {
         frameWidth = fr.width
         frameHeight = fr.height
         Log.i(TAG, "selected: ${f.name} ${fr.width}x${fr.height} frameIdx=${fr.index}")
+        Oplog.logf(
+            "UVC", "selected %s %dx%d frameIdx=%d intervals=%s",
+            f.name, fr.width, fr.height, fr.index,
+            fr.intervals.joinToString(",") { if (it > 0) "%.1f".format(1e7 / it) else "?" }
+        )
 
         // 5) 原厂 vendor 前置序列（显示模式 / LCD 状态读 + XU 0x0d0d 相机开关）
         //    必须在 probe 之前（Frida 抓包 re/liangliang/uvc40.txt 94–101 行）
@@ -650,6 +655,61 @@ class UvcCamera(private val ctx: Context) {
         Log.i(TAG, "buffers: frameSize=$frameSize urbSize=$urbSize")
         Log.i(TAG, "negotiated: ${negotiatedInfo()}")
         return true
+    }
+
+    /**
+     * 视场（FOV）三档：1.0× / 1.5× / 2.0×（原厂 `UVCCamera.setFov` → `libUVCCamera.so` 0xdb38）。
+     *
+     * 固件把 probe 里的 `dwFrameInterval` 当 FOV 选择器，输出尺寸不变（传感器侧裁切）：
+     * - 1280×720：level 0/1/2(/3) → 请求 30/25/26(/28) fps；
+     * - 1920×1080：level 0/1/2 → 23/25/24 fps。
+     * 其它分辨率（包括 640×480）原厂直接返回 -2，不支持。
+     * 原厂在**正在运行的流**上只做 SET_CUR(probe) + SET_CUR(commit)（libuvc `uvc_stream_ctrl`），
+     * 不停流、不切 alt。
+     *
+     * @return null 成功，否则失败原因
+     */
+    fun setFov(level: Int): String? {
+        val c = conn ?: return "摄像头未打开"
+        val alt = vsAlt ?: return "no VS interface"
+        val f = format ?: return "未选档位"
+        val fr = frame ?: return "未选档位"
+        val fps = when {
+            fr.width == 1280 && fr.height == 720 -> intArrayOf(30, 25, 26, 28).getOrNull(level)
+            fr.width == 1920 && fr.height == 1080 -> intArrayOf(23, 25, 24).getOrNull(level)
+            else -> return "FOV 只在 1280×720 / 1920×1080 下可用（当前 ${fr.width}×${fr.height}）"
+        } ?: return "FOV 档位越界: $level"
+        val interval = 10_000_000 / fps
+        val b = ByteArray(34)
+        val got = UsbGate.io("uvc:fov:get") {
+            c.controlTransfer(REQ_IN, UVC_GET_CUR, VS_PROBE, alt.id, b, 0, 34, CTRL_TIMEOUT)
+        }
+        if (got < 26) return "GET_CUR(probe) 失败: $got"
+        b[0] = 1
+        b[1] = 0
+        b[2] = f.index.toByte()
+        b[3] = fr.index.toByte()
+        b[4] = (interval and 0xff).toByte()
+        b[5] = ((interval shr 8) and 0xff).toByte()
+        b[6] = ((interval shr 16) and 0xff).toByte()
+        b[7] = ((interval shr 24) and 0xff).toByte()
+        val len = if (got >= 34) 34 else 26
+        val p = UsbGate.io("uvc:fov:probe") {
+            c.controlTransfer(REQ_OUT, UVC_SET_CUR, VS_PROBE, alt.id, b, 0, len, CTRL_TIMEOUT)
+        }
+        val back = ByteArray(34)
+        val n = UsbGate.io("uvc:fov:back") {
+            c.controlTransfer(REQ_IN, UVC_GET_CUR, VS_PROBE, alt.id, back, 0, len, CTRL_TIMEOUT)
+        }
+        val src = if (n >= 26) back else b
+        val cm = UsbGate.io("uvc:fov:commit") {
+            c.controlTransfer(REQ_OUT, UVC_SET_CUR, VS_COMMIT, alt.id, src, 0, len, CTRL_TIMEOUT)
+        }
+        Oplog.logf(
+            "UVC", "setFov level=%d %dx%d fps=%d interval=%d probe=%d back=%d(interval=%d) commit=%d",
+            level, fr.width, fr.height, fps, interval, p, n, if (n >= 8) u32(back, 4).toInt() else -1, cm
+        )
+        return if (p < 0 || cm < 0) "probe/commit 失败 ($p/$cm)" else null
     }
 
     /**

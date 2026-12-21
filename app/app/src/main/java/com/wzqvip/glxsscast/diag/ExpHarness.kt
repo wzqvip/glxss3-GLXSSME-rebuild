@@ -88,6 +88,17 @@ object ExpHarness {
     }
 
     /** 把当前 UVC 帧存成 PNG（验证解码画面用） */
+    fun uvcFov(level: Int): String {
+        val cam = activeCamera() ?: return "fov: no camera"
+        val err = cam.setFov(level)
+        return ("fov level=$level -> " + (err ?: "ok")).also { Oplog.log("EXP", it) }
+    }
+
+    /** 优先用页面上打开的摄像头（UI 预览），没有再用实验实例 */
+    var uiCamera: UvcCamera? = null
+
+    private fun activeCamera(): UvcCamera? = uiCamera?.takeIf { it.isRunning } ?: synchronized(lock) { uvc }
+
     fun uvcSnapshot(): String {
         val cam = synchronized(lock) { uvc } ?: return "snapshot: no uvc instance"
         val f = cam.saveSnapshot() ?: return "snapshot: no frame (frames=${cam.frameCount()})"

@@ -81,6 +81,11 @@ class DebugReceiver : BroadcastReceiver() {
                 "uvc_rawdump" -> Log.i(TAG, ExpHarness.uvcRawDump(app, intent.getIntExtra("n", 3)))
                 "uvc_bulk" -> bg("ExpUvcBulk") { Log.i(TAG, ExpHarness.uvcBulk(app)) }
                 "uvc_snapshot" -> bg("ExpUvcSnap") { Log.i(TAG, ExpHarness.uvcSnapshot()) }
+                // 实验：FOV 三档（需 1280×720 流）  --ei level 0|1|2
+                "uvc_fov" -> {
+                    val level = intent.getIntExtra("level", 0)
+                    bg("ExpUvcFov") { Log.i(TAG, ExpHarness.uvcFov(level)) }
+                }
                 "uvc_cycle" -> {
                     val n = intent.getIntExtra("n", 50)
                     val hold = intent.getIntExtra("hold", 400).toLong()
