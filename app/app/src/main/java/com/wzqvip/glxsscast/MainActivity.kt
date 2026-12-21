@@ -60,8 +60,6 @@ import com.wzqvip.glxsscast.diag.Oplog
 import com.wzqvip.glxsscast.lcd.LcdControl
 import com.wzqvip.glxsscast.lcd.LcdProtocol
 import com.wzqvip.glxsscast.lcd.ProductInfo
-import com.wzqvip.glxsscast.nav.Maneuver
-import com.wzqvip.glxsscast.nav.NavBus
 import com.wzqvip.glxsscast.record.RecordSource
 import com.wzqvip.glxsscast.record.VideoRecorder
 import com.wzqvip.glxsscast.settings.HidAction
@@ -143,8 +141,6 @@ class MainActivity : ComponentActivity() {
     private var hidClickAction by mutableStateOf(HidAction.SNAPSHOT)
     private var hidLongAction by mutableStateOf(HidAction.CAST_TOGGLE)
     private var hidMode by mutableStateOf(HidSensor.Mode.POLL)
-
-    // ---- 导航 HUD（读 Google 地图通知 → UDP → Pi；见 nav/NavBus.kt） ----
 
     // ---- 传感器量程 / 姿态可视化（演示用） ----
     private data class Vec3(val x: Float, val y: Float, val z: Float) {
@@ -535,8 +531,6 @@ class MainActivity : ComponentActivity() {
         hidClickAction = HidAction.from(prefs.hidClickAction)
         hidLongAction = HidAction.from(prefs.hidLongAction)
         hidMode = if (prefs.hidMode == "interrupt") HidSensor.Mode.INTERRUPT else HidSensor.Mode.POLL
-        // 导航 HUD 配置（IP/端口/开关）由 NavHudSection 直接读写 Prefs；
-        // 通知使用权与 NotificationListenerService 由系统管理。
         accFsr = prefs.accFsr
         gyroFsr = prefs.gyroFsr
         hidOn = false
@@ -655,66 +649,6 @@ class MainActivity : ComponentActivity() {
                 "fsr_estimate" -> estimateAccRange()
                 "level_calib" -> calibrateLevel()
                 "sensor_attr" -> readImuAttributes()
-                "nav_start" -> {
-                    // 无 UI 的导航链路自测（不用解锁屏幕）：
-                    // adb shell am start -n com.wzqvip.glxsscast/.MainActivity \
-                    //   --es cmd nav_start --es maneuver right --ei nav_distance 500
-                    val maneuver = Maneuver.fromKey(
-                        intent.getStringExtra("maneuver") ?: "right"
-                    )
-                    NavBus.simulate(
-                        this,
-                        maneuver = maneuver,
-                        distanceMeters = intent.getFloatExtra("nav_distance", 500f).toDouble(),
-                        etaSeconds = intent.getIntExtra("nav_eta", 120).toLong(),
-                        remainMeters = intent.getFloatExtra("nav_remain", 2400f).toDouble(),
-                    )
-                    status = "已模拟导航通知（$maneuver）"
-                }
-                "nav_stop" -> {
-                    NavBus.onNavigationEnded()
-                    NavBus.clearDebug()
-                    status = "已停止导航 HUD 发送"
-                }
-                // 方案 A：手机直推眼镜（无需 root 广播，走 Activity 的 exported intent）
-                //   adb shell am start -n com.wzqvip.glxsscast/.MainActivity \
-                //     --es cmd nav_hud_png --es maneuver right --ei nav_distance 500
-                "nav_hud_png" -> {
-                    val maneuver = Maneuver.fromKey(
-                        intent.getStringExtra("maneuver") ?: "right"
-                    )
-                    // 兼容 --ei / --ef / --el：Number 统一转 double
-                    fun numberExtra(key: String, fallback: Double): Double =
-                        (intent.extras?.get(key) as? Number)?.toDouble() ?: fallback
-                    // use_last=1：抓「最近一条真实 Maps 通知」而不是造一条
-                    val frame = if (intent.getBooleanExtra("use_last", false)) {
-                        null
-                    } else {
-                        com.wzqvip.glxsscast.nav.NavParser.simulate(
-                            maneuver = maneuver,
-                            distanceMeters = numberExtra("nav_distance", 500.0),
-                            etaSeconds = numberExtra("nav_eta", 120.0).toLong(),
-                            remainMeters = numberExtra("nav_remain", 2400.0),
-                            label = intent.getStringExtra("label"),
-                        )
-                    }
-                    val path = com.wzqvip.glxsscast.nav.NavHudPusher.capturePng(
-                        this, frame, note = "Activity intent",
-                        waiting = intent.getBooleanExtra("waiting", false),
-                    )
-                    status = if (path.isEmpty()) "抓 PNG 失败（见 oplog）" else "PNG: $path"
-                }
-                "nav_hud_push" -> {
-                    com.wzqvip.glxsscast.nav.NavHudPusher.pushOnce(this)
-                    status = "已请求立即推一帧导航 HUD"
-                }
-                "nav_direct" -> {
-                    val on = intent.getIntExtra("on", 1) != 0
-                    prefs.navDirect = on
-                    if (on) com.wzqvip.glxsscast.nav.NavHudPusher.start(this)
-                    else com.wzqvip.glxsscast.nav.NavHudPusher.stop()
-                    status = if (on) "导航 HUD 直推已开启" else "导航 HUD 直推已关闭"
-                }
                 "oplog_dump" -> {
                     Oplog.dumpCrash("manual")
                     updateCrashInfo()
@@ -2426,10 +2360,6 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
-
-                    HorizontalDivider()
-                    // 导航 HUD（Google 地图通知 → 手机直推 640×400 USB 帧；UDP → Pi 为可选）
-                    com.wzqvip.glxsscast.nav.NavHudSection(prefs)
 
                     HorizontalDivider()
                     Text("投屏", style = MaterialTheme.typography.titleSmall)

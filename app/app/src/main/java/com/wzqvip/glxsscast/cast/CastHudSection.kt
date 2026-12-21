@@ -38,7 +38,6 @@ fun CastHudSection(onStatus: (String) -> Unit) {
     var hudOn by remember { mutableStateOf(prefs.hudOn) }
     var hudPos by remember { mutableStateOf(prefs.hudPos) }
     var hudAlpha by remember { mutableStateOf(prefs.hudAlpha) }
-    var hudNavOnly by remember { mutableStateOf(prefs.hudNavOnly) }
     var contentDetect by remember { mutableStateOf(prefs.aaContentDetect) }
     var contentDesc by remember { mutableStateOf(CastService.contentDesc) }
     var running by remember { mutableStateOf(CastService.running) }
@@ -50,7 +49,6 @@ fun CastHudSection(onStatus: (String) -> Unit) {
         CastHud.enabled = hudOn
         CastHud.position = hudPos
         CastHud.alphaPct = hudAlpha
-        CastHud.navOnly = hudNavOnly
         CastService.aaContent = contentDetect
         while (true) {
             contentDesc = CastService.contentDesc
@@ -65,12 +63,10 @@ fun CastHudSection(onStatus: (String) -> Unit) {
         CastHud.enabled = hudOn
         CastHud.position = hudPos
         CastHud.alphaPct = hudAlpha
-        CastHud.navOnly = hudNavOnly
         CastHud.reset()
         prefs.hudOn = hudOn
         prefs.hudPos = hudPos
         prefs.hudAlpha = hudAlpha
-        prefs.hudNavOnly = hudNavOnly
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -118,7 +114,7 @@ fun CastHudSection(onStatus: (String) -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text("HUD 叠加到 AA 画面", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "时间 / lux / 水平仪气泡 / 导航箭头画在 AA 帧之上，可单独关掉。" +
+                    "时间 / lux / 水平仪气泡画在 AA 帧之上，可单独关掉。" +
                         "通知栏也有「HUD 开/关」动作（息屏时不用回 App）。",
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -158,17 +154,6 @@ fun CastHudSection(onStatus: (String) -> Unit) {
                 valueRange = 20f..100f,
                 modifier = Modifier.fillMaxWidth()
             )
-
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("极简：只画导航箭头", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = hudNavOnly,
-                    onCheckedChange = { hudNavOnly = it; applyHud() }
-                )
-            }
         }
     }
 }

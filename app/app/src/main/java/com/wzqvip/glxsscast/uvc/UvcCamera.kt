@@ -80,9 +80,13 @@ class UvcCamera(private val ctx: Context) {
         const val PID = 0x0030
         private const val TAG = "UvcCamera"
 
-        /** 目标分辨率（厂商日志实测） */
         /** 解码输出 Bitmap 的轮转张数（见 bmpPool） */
         private const val BITMAP_POOL = 3
+
+        /** 档位列表只列默认帧率不低于此值的档位（见 buildOptions） */
+        private const val MIN_OPTION_FPS = 1f
+
+        /** 目标分辨率（厂商日志实测） */
         const val TARGET_W = 640
         const val TARGET_H = 480
 
@@ -507,11 +511,24 @@ class UvcCamera(private val ctx: Context) {
         return true
     }
 
-    /** 从描述符解析结果构建 UI 档位列表：YV12 → MJPEG → 其它，分辨率从大到小 */
+    /**
+     * 从描述符解析结果构建 UI 档位列表：YV12 → MJPEG → 其它，分辨率从大到小。
+     *
+     * 默认帧率低于 [MIN_OPTION_FPS] 的档位不列出：本机描述符里 YV12 4128×3104 / 3264×2448
+     * 报 0 fps、1280×960 报 0.1 fps——前两个是传感器静态拍照尺寸，未压缩一帧 12–19 MB，
+     * USB 2.0 bulk 根本跑不成视频流；列出来只会让人点了没画面。
+     */
     private fun buildOptions(formats: List<FormatDesc>): List<StreamOption> {
         val out = ArrayList<StreamOption>()
         for (f in formats) {
             for (fr in f.frames) {
+                if (fr.fps < MIN_OPTION_FPS) {
+                    Oplog.logf(
+                        "UVC", "skip option %s %dx%d fps=%.1f（< %.0f fps，不列出）",
+                        f.name, fr.width, fr.height, fr.fps, MIN_OPTION_FPS
+                    )
+                    continue
+                }
                 out += StreamOption(
                     formatName = f.name,
                     mapping = f.mapping,

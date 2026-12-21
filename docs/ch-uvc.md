@@ -49,6 +49,7 @@ claim if0 (VC) + if1 (VS)
 | UVC 版本 | `bcdUVC = 0x0110`（1.10）→ probe 结构 34 B（UVC 1.0 是 26 B） |
 | 格式 | `bFormatIndex=1` → **YV12 未压缩**（`idx2` 是 MJPEG） |
 | 帧档位 | 1920×1080、1280×720、640×480；实测选中 `bFrameIndex=4` → 640×480@30 |
+| 不列出的档位 | 描述符里还有 YV12 4128×3104 / 3264×2448（报 0 fps）和 1280×960（0.1 fps）：前两个是传感器静态拍照尺寸，未压缩一帧 12–19 MB，USB 2.0 跑不成视频流。App 只列默认帧率 ≥ 1 fps 的档位（`UvcCamera.MIN_OPTION_FPS`），被过滤的会在 oplog 记一条 `skip option` |
 | 实际帧率 | **29.7–30.4 fps**（2026-11-22 Pixel 10 Pro Fold 实测；描述符上限 30） |
 | 一帧 | `460800 = 640×480×1.5`，**无 stride padding** |
 | 一帧总长 | `460812 = 460800 + 12`（12 B UVC payload header，整帧只有这 1 个 header） |

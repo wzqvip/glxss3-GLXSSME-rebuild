@@ -46,17 +46,7 @@ class Prefs private constructor(ctx: Context) {
         private const val KEY_HUD = "hud_on"
         private const val KEY_HUD_ALPHA = "hud_alpha"
         private const val KEY_HUD_POS = "hud_pos"
-        private const val KEY_HUD_NAV_ONLY = "hud_nav_only"
-        // 导航 HUD（Google 地图通知 → 眼镜直推 / Pi Wi-Fi UDP）
-        private const val KEY_NAV_IP = "nav_host"
-        private const val KEY_NAV_PORT = "nav_udp_port"
-        private const val KEY_NAV_SEND = "nav_send"
         private const val KEY_DEBUG_INTENTS = "debug_intents"
-        private const val KEY_NAV_DIRECT = "nav_direct"
-
-        /** 导航 HUD 默认目标：Pi Zero 2 W 的 Wi-Fi 地址。 */
-        const val DEFAULT_NAV_HOST = "192.168.2.128"
-        const val DEFAULT_NAV_PORT = 9999
 
         @Volatile private var inst: Prefs? = null
         fun get(ctx: Context): Prefs =
@@ -190,34 +180,6 @@ class Prefs private constructor(ctx: Context) {
     var hudPos: Int
         get() = sp.getInt(KEY_HUD_POS, 0).coerceIn(0, 2)
         set(v) { sp.edit().putInt(KEY_HUD_POS, v.coerceIn(0, 2)).apply() }
-
-    /** 只画导航（不画水平仪/lux），给「不想被挡」的场景 */
-    var hudNavOnly: Boolean
-        get() = sp.getBoolean(KEY_HUD_NAV_ONLY, false)
-        set(v) { sp.edit().putBoolean(KEY_HUD_NAV_ONLY, v).apply() }
-
-    // ---- 导航 HUD（Google 地图通知 → Pi Wi-Fi UDP，默认 192.168.2.128:9999） ----
-    /** Pi 的地址。 */
-    var navHost: String
-        get() = sp.getString(KEY_NAV_IP, DEFAULT_NAV_HOST)?.trim()
-            ?.ifEmpty { DEFAULT_NAV_HOST } ?: DEFAULT_NAV_HOST
-        set(v) { sp.edit().putString(KEY_NAV_IP, v.trim()).apply() }
-
-    /** UDP 端口。 */
-    var navPort: Int
-        get() = sp.getInt(KEY_NAV_PORT, DEFAULT_NAV_PORT).coerceIn(1, 65535)
-        set(v) { sp.edit().putInt(KEY_NAV_PORT, v.coerceIn(1, 65535)).apply() }
-
-    // ---- 导航 HUD ----
-    /** 「导航 HUD → 眼镜」直推开关（方案 A：手机直接走 USB bulk 推 640×400 RGBA）。 */
-    var navDirect: Boolean
-        get() = sp.getBoolean(KEY_NAV_DIRECT, true)
-        set(v) { sp.edit().putBoolean(KEY_NAV_DIRECT, v).apply() }
-
-    /** 旧方案：把导航 JSON 发到 Pi（Wi-Fi UDP）。默认关，作为独立场景备选。 */
-    var navSend: Boolean
-        get() = sp.getBoolean(KEY_NAV_SEND, false)
-        set(v) { sp.edit().putBoolean(KEY_NAV_SEND, v).apply() }
 
     /**
      * 是否接受 `adb shell am start ... --es cmd <命令>` 这类调试命令。

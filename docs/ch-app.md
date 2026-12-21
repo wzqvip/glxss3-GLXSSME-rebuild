@@ -36,14 +36,6 @@ com.wzqvip.glxsscast
 │   └─ LcdControl.kt      亮度/开关屏/roll/模式/状态/版本/EEPROM/自动亮度/LED
 ├─ cast/
 │   └─ CastService.kt     MediaProjection → VirtualDisplay → ImageReader → 映射 → USB
-├─ nav/                   导航 HUD（0.1.8）：Maps 通知 → 手机渲染 → 直推眼镜
-│   ├─ NavListenerService.kt  读 com.google.android.apps.maps 的导航通知
-│   ├─ NavParser.kt       指令/距离/机动/ETA/路名 解析 + 图标相似度兜底
-│   ├─ NavProtocol.kt     NavFrame / Maneuver / UDP JSON
-│   ├─ NavBus.kt          最近一帧、授权状态、UDP 发送、直推回调
-│   ├─ NavHudRenderer.kt  640×400 RGBA Canvas 渲染（箭头/距离/指令/路名）
-│   ├─ NavHudPusher.kt    1 Hz 直推调度 + 开屏 + PNG 抓图
-│   └─ NavHudSection.kt   页面：授权、开关、实时预览、模拟/抓帧
 └─ uvc/
     ├─ UvcCamera.kt       描述符解析、probe/commit、收流组帧、YUV 解码、拍照
     ├─ Yuv.kt             YV12/I420/NV12/NV21/YUY2/UYVY → ARGB（整数运算）
@@ -54,10 +46,6 @@ com.wzqvip.glxsscast
 |---|---:|---|---|
 | `MainActivity.kt` | 652 | UI、权限、广播、测试按钮、画面调整 | 全部 |
 | `cast/CastService.kt` | 545 | 投屏前台服务、旋转适配、三种映射 | `UsbLink`、`LcdControl` |
-| `nav/NavHudPusher.kt` | 380 | 导航 HUD 1 Hz 直推、开屏、PNG 抓图 | `UsbLink`、`LcdControl`、`NavBus` |
-| `nav/NavHudRenderer.kt` | 440 | 640×400 深色 HUD（无罗盘） | `LcdProtocol` |
-| `nav/NavParser.kt` | 650 | Maps 通知字段解析、路名抽取、图标比对 | `Notification` |
-| `nav/NavListenerService.kt` | 120 | 通知监听 + 启动时重扫 | `NavBus` |
 | `uvc/UvcCamera.kt` | 1022 | UVC 全流程 | `Yuv`、`UsbManager` |
 | `usb/UsbLink.kt` | 205 | 连接与 bulk | — |
 | `usb/MyriadBootLoader.kt` | 109 | 固件解密 + 灌写 | `UsbManager` |
@@ -71,13 +59,11 @@ com.wzqvip.glxsscast
 **技术栈**：Kotlin 2.0.21、AGP 8.7.3、Compose BOM 2024.10.01、`minSdk 26 / targetSdk 35`、JDK 17。
 无第三方运行时依赖（只有 AndroidX）。
 
-### 2.1 导航 HUD（0.1.8 起，方案 A：手机直推眼镜）
+### 2.1 导航 HUD（已移除）
 
-`NotificationListenerService` 读 Google 地图导航通知 → `NavParser` 解析 → `NavHudRenderer`
-画 640×400 RGBA（大箭头 + 距离 + 指令 + 路名 + ETA）→ 复用投屏的 `LcdProtocol` 16 B 头 +
-1 MB bulk OUT **直推眼镜**，每秒一帧、数据变化立即补一帧。不需要 Pi/UDP，投屏进行中自动暂停。
-无眼镜时可把渲染结果抓成 PNG 到 `getExternalFilesDir/nav-hud/` 检查。
-完整用法/字段/实测见 [nav-hud.md](nav-hud.md)。
+0.1.8 曾有「读 Google 地图导航通知 → 手机渲染 640×400 → 直推眼镜」的导航 HUD（`nav/` 包），
+2026-12-21 已整体删除（连同通知监听服务、`INTERNET` / 通知使用权权限、投屏 HUD 里的导航条）。
+需要时可从 git 历史（`e30fed8` 及之前）找回 `nav/` 与 `docs/nav-hud.md`。
 
 ### 2.2 Android Auto 投屏（AA 画面 → 眼镜）
 
@@ -87,7 +73,7 @@ com.wzqvip.glxsscast
 | 文件 | 作用 |
 |---|---|
 | `cast/CastGeom.kt` | 抓屏帧 → 640×400 的几何映射 + **AA 内容区（letterbox）自动识别** |
-| `cast/CastHud.kt` | HUD 叠加层（时间 / lux / 水平仪气泡 / 导航箭头），局部 alpha 混合 |
+| `cast/CastHud.kt` | HUD 叠加层（时间 / lux / 水平仪气泡），局部 alpha 混合 |
 | `cast/CastHudSection.kt` | 页面上的「内容区识别 + HUD」设置面板 |
 | `cast/CastService.kt` | 每帧：`content.tick()` → `CastGeom.map()` → `CastHud.compose()` → 翻转 → USB |
 
@@ -129,19 +115,19 @@ com.wzqvip.glxsscast
 
 > iPhone/普通投屏场景：整屏没有黑边时识别直接返回「全屏」，三档行为与旧版一致。
 
-#### 2.2.3 HUD 叠加（时间 / lux / 水平仪 / 导航）
+#### 2.2.3 HUD 叠加（时间 / lux / 水平仪）
 
 `CastHud` 在映射之后、180° 翻转之前把 HUD 混合进 640×400 RGBA（同一帧，不再二选一）：
 
-- **只重画变化的部分**：Canvas 画到一张透明 Bitmap 上，时钟 1 Hz、姿态 ~10 Hz、
-  导航变化时；每帧只对每个元素记录的矩形做 alpha 混合（约 1 万像素/帧，占整屏 4%），
+- **只重画变化的部分**：Canvas 画到一张透明 Bitmap 上，时钟 1 Hz、姿态 ~10 Hz；
+  每帧只对每个元素记录的矩形做 alpha 混合（约 1 万像素/帧，占整屏 4%），
   静态画面几乎零成本。
-- **数据来源**：时间（服务内自己算）、导航（`NavBus`，通知监听服务常驻）、
+- **数据来源**：时间（服务内自己算）、
   lux/水平仪（`MainActivity` 的 HID 姿态回调 `applySensorReport()` 推进来，28 B 报告里的 u16 lux）。
   姿态超过 4 s 没更新就画成灰色，不会假装有数据。
-- **三种版式**：四角（水平仪左上 / 时间+lux 右上 / 导航贴底）、顶部条、底部条。
+- **三种版式**：四角（水平仪左上 / 时间+lux 右上）、顶部条、底部条。
   顶部条 24 px 正好落在「适应」模式的上留边里 → **完全不挡 AA 画面**。
-- 透明度 20–100%，可「极简：只画导航箭头」。通知栏第 4 个动作 `HUD 开/关` 可在息屏时切换。
+- 透明度 20–100%。通知栏第 4 个动作 `HUD 开/关` 可在息屏时切换。
 - 文字都带黑色描边，浅色地图上也读得清。
 
 #### 2.2.4 后台与息屏
@@ -172,7 +158,7 @@ com.wzqvip.glxsscast
 | 内容区识别 + 三档映射 | `CastGeomTest` 8/8 通过（合成 866×400 帧，断言精确到 ±3 px） |
 | HUD 叠加 | 真机抓帧 → `screenshots/aa-hud-corners-640x400.png`： |
 | | 水平仪（左上，无姿态数据时灰色）、`20:27:35` 时间 + lux（右上）、 |
-| | 底部导航条「箭头 + 现在 + 驶向Red Iris Dr」（来自真实 Google 地图导航通知） |
+| | 底部导航条「箭头 + 现在 + 驶向Red Iris Dr」（当时的导航功能，现已移除） |
 | 真关屏（Doze） | `mWakefulness=Dozing` 起 **10 s 内 0 帧** → 眼镜画面冻住，「关屏」路线不可行 |
 | 单应用抓取 | 可行（`screenshots/aa-singleapp-frame.png`）：黑遮罩不进画面 |
 

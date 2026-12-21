@@ -262,7 +262,6 @@ class CastService : Service() {
         CastHud.enabled = prefs.hudOn
         CastHud.alphaPct = prefs.hudAlpha
         CastHud.position = prefs.hudPos
-        CastHud.navOnly = prefs.hudNavOnly
         registerDetachReceiver()
     }
 
