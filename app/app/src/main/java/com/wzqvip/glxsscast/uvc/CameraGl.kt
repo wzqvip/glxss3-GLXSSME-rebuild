@@ -42,6 +42,12 @@ class CameraGl {
     /** 眼镜输出：每帧一份 640×400 RGBA（从上到下、R,G,B,A），在 GL 线程上回调，需尽快返回 */
     fun interface RgbaSink {
         fun onRgba(buf: ByteBuffer, width: Int, height: Int)
+
+        /**
+         * 这一帧要不要（[srcW]×[srcH] 是摄像头原始尺寸）。返回 false 就连 glReadPixels 都省掉：
+         * 1 MB 读回是 GL 线程上最贵的一步。
+         */
+        fun wantsFrame(srcW: Int, srcH: Int): Boolean = true
     }
 
     companion object {
@@ -110,6 +116,8 @@ class CameraGl {
     @Volatile private var lcdSink: RgbaSink? = null
     @Volatile private var lcdW = 640
     @Volatile private var lcdH = 400
+    /** 调试：暂停往预览 Surface 画（录像/眼镜不受影响） */
+    @Volatile var previewPaused = false
     /** 预览 180° 翻转（同时作用于预览，不作用于录像/眼镜） */
     @Volatile var previewFlip180 = false
 
@@ -418,7 +426,9 @@ class CameraGl {
         // 1) 眼镜：先画（readPixels 是同步的，越早越不拖后面）
         val sink = lcdSink
         val lbuf = lcdBuf
-        if (sink != null && lbuf != null && lcdSurface != EGL14.EGL_NO_SURFACE && makeCurrent(lcdSurface)) {
+        if (sink != null && lbuf != null && lcdSurface != EGL14.EGL_NO_SURFACE &&
+            sink.wantsFrame(w, h) && makeCurrent(lcdSurface)
+        ) {
             // glReadPixels 从左下角开始读：y 取反，读出来的第 0 行就是图像顶部
             val f = if (LcdProtocol.flip180) -1f else 1f  // 跟随投屏的 180° 翻转
             drawFit(lcdW, lcdH, w, h, f, -f)
@@ -440,7 +450,7 @@ class CameraGl {
             }
         }
         // 3) 手机预览：按 Surface 实际尺寸等比适配
-        if (preview.egl != EGL14.EGL_NO_SURFACE && makeCurrent(preview.egl)) {
+        if (!previewPaused && preview.egl != EGL14.EGL_NO_SURFACE && makeCurrent(preview.egl)) {
             val sz = IntArray(2)
             EGL14.eglQuerySurface(display, preview.egl, EGL14.EGL_WIDTH, sz, 0)
             EGL14.eglQuerySurface(display, preview.egl, EGL14.EGL_HEIGHT, sz, 1)

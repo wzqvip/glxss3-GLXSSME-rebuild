@@ -121,6 +121,12 @@ class UvcCamera(private val ctx: Context) {
          * libusb（原厂）内部也是把 460822 拆成 16 KiB URB，只是它对 App 隐藏了拆分/重组。
          */
         private const val BULK_CHUNK = 16 * 1024
+        /**
+         * 异步读：Android 9+ 的 `UsbRequest.queue(ByteBuffer)` 不再限 16 KiB，用 64 KiB × 12
+         * （约 0.75 MB 在途）；更老的系统仍按 16 KiB × 24。
+         */
+        private val ASYNC_CHUNK = if (android.os.Build.VERSION.SDK_INT >= 28) 64 * 1024 else BULK_CHUNK
+        private val ASYNC_DEPTH = if (android.os.Build.VERSION.SDK_INT >= 28) 12 else 24
 
         /** 探测设备的视频格式/帧描述符（不 claim 接口，只读描述符），用于诊断 */
         fun describe(usb: UsbManager, device: UsbDevice): String {
@@ -645,8 +651,8 @@ class UvcCamera(private val ctx: Context) {
         frameSize = max(fr.maxFrameSize, estimateFrameBytes(f.mapping, fr.width, fr.height))
         urbSize = frameSize + URB_SLACK
         frameBuf = ByteArray(frameSize + 64)
-        transferBuf = ByteArray(BULK_CHUNK)
-        rxBuf = ByteArray(frameSize + MAX_HDR + BULK_CHUNK + 64)
+        transferBuf = ByteArray(max(BULK_CHUNK, ASYNC_CHUNK))
+        rxBuf = ByteArray(frameSize + MAX_HDR + max(BULK_CHUNK, ASYNC_CHUNK) + 64)
         frameLen = 0
         invalidStreak = 0
         invalidTotal = 0
@@ -1222,13 +1228,22 @@ class UvcCamera(private val ctx: Context) {
         var timeouts = 0
         var fastFails = 0
         var lastLog = 0L
+        // 异步多 URB 读（失败就退回同步 bulkTransfer）
+        val async = try {
+            AsyncBulkIn(c, ep, ASYNC_DEPTH, ASYNC_CHUNK).takeIf { it.ok }
+        } catch (t: Throwable) {
+            Oplog.logf("UVC", "async bulk 初始化失败 %s，退回同步读", t.message)
+            null
+        }
+        Oplog.logf("UVC", "reader mode=%s", if (async != null) "async ${ASYNC_DEPTH}x${ASYNC_CHUNK / 1024}K" else "sync")
         // 整个读循环再兜一层 Throwable：设备拔出后 bulkTransfer / append / dumpUrb 都可能抛，
         // 后台线程的未捕获异常在 Android 上会杀掉整个进程（= 闪退）。
         try {
         while (running) {
             val t0 = SystemClock.elapsedRealtime()
             val n = try {
-                c.bulkTransfer(ep, buf, buf.size, BULK_TIMEOUT)
+                if (async != null) async.read(buf, BULK_TIMEOUT.toLong())
+                else c.bulkTransfer(ep, buf, BULK_CHUNK, BULK_TIMEOUT)
             } catch (t: Throwable) {
                 Log.e(TAG, "bulkTransfer threw", t)
                 break
@@ -1346,6 +1361,13 @@ class UvcCamera(private val ctx: Context) {
             Oplog.logf("UVC", "reader 异常 %s: %s", t.javaClass.simpleName, t.message)
             Log.e(TAG, "readLoop threw", t)
         } finally {
+            if (async != null) {
+                try {
+                    if (async.outOfOrder > 0) Oplog.logf("UVC", "async 乱序完成 %d 次", async.outOfOrder)
+                    async.close()
+                } catch (_: Throwable) {
+                }
+            }
             frameLen = 0
             // 读循环退出（设备断开/连续 fast-fail）时把 running 归位，否则上层会以为还在出流
             running = false

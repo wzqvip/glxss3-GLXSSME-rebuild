@@ -83,6 +83,11 @@ class DebugReceiver : BroadcastReceiver() {
                 "uvc_snapshot" -> bg("ExpUvcSnap") { Log.i(TAG, ExpHarness.uvcSnapshot()) }
                 // 实验：FOV 三档（需 1280×720 流）  --ei level 0|1|2
                 // GPU 管线自检：合成彩条喂给 CameraGl（预览 + 录像 + 眼镜读回），不需要摄像头
+                "uvc_preview_pause" -> {
+                    val on = intent.getBooleanExtra("on", true)
+                    ExpHarness.uiCamera?.gl?.previewPaused = on
+                    Oplog.logf("DEBUG", "preview paused=%b", on)
+                }
                 "uvc_gl_selftest" -> {
                     val sec = intent.getIntExtra("sec", 3)
                     bg("ExpGlSelfTest") { Log.i(TAG, ExpHarness.glSelfTest(app, sec)) }

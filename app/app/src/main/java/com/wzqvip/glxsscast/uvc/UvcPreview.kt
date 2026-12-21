@@ -33,17 +33,26 @@ private const val TAG = "UvcPreview"
 @Composable
 fun rememberUvcCamera(): UvcCamera {
     val ctx = LocalContext.current
-    val camera = remember { UvcCamera(ctx.applicationContext) }
-    DisposableEffect(camera) {
-        val gl = try {
-            CameraGl()
-        } catch (t: Throwable) {
-            // GL 起不来就退回 CPU 转换（旧路径仍然完整）
-            Oplog.logf("UVCGL", "init 失败，退回 CPU：%s", t.message)
-            null
+    // GL 必须在第一次组合时就挂上：UvcPreview 按 camera.gl 是否为 null 选 SurfaceView / TextureView，
+    // 放到 DisposableEffect 里会晚一帧，结果永远选成 TextureView（每帧触发整页重绘）。
+    val camera = remember {
+        UvcCamera(ctx.applicationContext).also { cam ->
+            val gl = try {
+                CameraGl()
+            } catch (t: Throwable) {
+                // GL 起不来就退回 CPU 转换（旧路径仍然完整）
+                Oplog.logf("UVCGL", "init 失败，退回 CPU：%s", t.message)
+                null
+            }
+            if (gl != null && !gl.ready) {
+                Oplog.logf("UVCGL", "init 未就绪，退回 CPU：%s", gl.lastError)
+                gl.release()
+            }
+            cam.gl = gl?.takeIf { it.ready }
         }
-        camera.gl = gl?.takeIf { it.ready }
-        if (gl != null && !gl.ready) Oplog.logf("UVCGL", "init 未就绪，退回 CPU：%s", gl.lastError)
+    }
+    DisposableEffect(camera) {
+        val gl = camera.gl
         onDispose {
             camera.close()
             camera.gl = null
@@ -92,6 +101,33 @@ fun UvcPreview(
     }
 
     camera.gl?.previewFlip180 = flip180
+
+    // GL 模式用 SurfaceView：帧直接交给 SurfaceFlinger 合成，不会每帧触发 View 树重绘
+    // （TextureView 实测让主线程 + RenderThread 多吃 ~30% CPU）；CPU 回退模式仍用 TextureView。
+    if (camera.gl != null) {
+        AndroidView(
+            factory = { c ->
+                android.view.SurfaceView(c).apply {
+                    this.holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                        override fun surfaceCreated(h: android.view.SurfaceHolder) {
+                            camera.gl?.setPreview(h.surface)
+                        }
+
+                        override fun surfaceChanged(h: android.view.SurfaceHolder, f: Int, w: Int, hh: Int) {
+                            camera.gl?.setPreview(h.surface)
+                        }
+
+                        override fun surfaceDestroyed(h: android.view.SurfaceHolder) {
+                            // 同步解绑：返回后 GL 不再引用这个 Surface
+                            camera.gl?.setPreview(null)
+                        }
+                    })
+                }
+            },
+            modifier = modifier
+        )
+        return
+    }
 
     AndroidView(
         factory = { c ->

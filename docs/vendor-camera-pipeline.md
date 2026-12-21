@@ -58,6 +58,15 @@ startCaptureScreen(1)                   → LCDService 读 VirtualDisplay 的帧
 | YV12 640×480 | 17–20 fps（同时手机投屏 10 fps） | 原厂标称 30 |
 | YV12 1280×720 | 约 7 fps，App CPU 约 70% | 帧大小 1382400 B，组帧正常，纯 CPU 瓶颈 |
 
+改成 GPU 管线 + 异步多 URB 读之后（2026-12-21，同一台手机）：
+
+| 场景 | 摄像头 / 录像 | 眼镜 | 备注 |
+|---|---|---|---|
+| 720p 只预览 | 24.9 fps（切 FOV 后 29.3） | — | GL 每帧 2–4 ms，0 丢帧 |
+| 720p 预览 + 录像 + 投眼镜 | 23.0 fps，0 丢帧，8.8 Mbps，硬件编码 `c2.qti.avc.encoder` | ~12 fps | 眼镜在 ≥720p 时限 15 fps 让出 USB 带宽 |
+| 720p 同上，眼镜不限速 | 18.5 fps | ~18 fps | 720p 35 MB/s + LCD 19 MB/s，USB 2.0 bulk 吃满 |
+| 640×480 预览 + 录像 + 投眼镜 | 20.0 fps，0 丢帧 | 20 fps | 这档固件本身就是 20 fps |
+
 **已实现（2026-12-21）**，见 [ch-app.md §2.1.2](ch-app.md)。原方案：**YV12 三个平面直接当 GL 纹理上传，片元着色器做 BT.601 full range 转 RGB**，
 再用 EGL 把同一帧画到 ① 手机预览 Surface ② `MediaCodec` 输入 Surface ③（可选）一个 640×400 的
 `ImageReader`，给眼镜 LCD 用。这样转换和缩放都在 GPU 上，CPU 只剩 USB 收包。
@@ -129,7 +138,8 @@ adb shell "su -c 'am broadcast -n com.wzqvip.glxsscast/.diag.DebugReceiver --es 
 
 ### 4.4 待验证
 
-- [ ] 720p 描述符的 interval 列表里有没有 25/26/28。
-- [ ] 运行中 re-commit 后画面是否真的放大、是否需要清 EP halt 或重同步帧头。
+- [x] 720p 描述符的 interval 列表里有没有 25/26/28：有，完整列表 `60,58,56,55,30,28,26,25,24,23,22,21,20`。
+- [x] 运行中 re-commit 后画面是否真的放大：是，1.5× / 2.0× 逐级放大中心区域；不用停流，不用清 halt，
+  帧头同步不受影响（LG G850N 实测，拍照对比）。精确倍率还没用标定图量过。
 - [ ] 如果固件不接受运行中 commit，退一步用 `restartStream()`（停流 → probe 新帧率 → 重启），代价是约 1 s 黑帧。
 - [ ] 640×480 下能否用同样的帧率技巧（原厂不支持，可能固件也不支持）。

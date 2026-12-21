@@ -23,6 +23,11 @@ class CameraLcdOut(private val usb: UsbLink) : CameraGl.RgbaSink {
     companion object {
         /** 眼镜刷新上限：留 USB 带宽给摄像头 bulk IN（1 MB/帧 × 25 = 25 MB/s） */
         private const val MIN_INTERVAL_MS = 40L
+        /**
+         * 摄像头 ≥ 720p 时眼镜降到 ~15 fps：720p YV12 一帧 1.38 MB，25 fps 就是 35 MB/s，
+         * 再加 LCD 20 fps × 1 MB，USB 2.0 bulk 吃不下（实测摄像头被拖到 18.7 fps）。
+         */
+        private const val MIN_INTERVAL_HIRES_MS = 66L
         private const val FAIL_LIMIT = 10
     }
 
@@ -79,17 +84,31 @@ class CameraLcdOut(private val usb: UsbLink) : CameraGl.RgbaSink {
         Oplog.logf("UVCLCD", "stop sent=%d skipped=%d", framesSent, framesSkipped)
     }
 
+    /** 摄像头当前每帧像素数（[wantsFrame] 时更新），决定眼镜刷新上限 */
+    @Volatile var sourcePixels = 0
+
+    /** GL 线程：到时间且上一帧发完了才要（否则连读回都省掉） */
+    override fun wantsFrame(srcW: Int, srcH: Int): Boolean {
+        if (!running || CastService.running) return false
+        sourcePixels = srcW * srcH
+        val minGap = if (sourcePixels >= 1280 * 720) MIN_INTERVAL_HIRES_MS else MIN_INTERVAL_MS
+        if (SystemClock.elapsedRealtime() - lastAt < minGap) return false
+        if (sending.get()) {
+            framesSkipped++
+            return false
+        }
+        return true
+    }
+
     /** GL 线程：拷一份帧，通知发送线程 */
     override fun onRgba(buf: ByteBuffer, width: Int, height: Int) {
         if (!running || CastService.running) return
         if (width != LcdProtocol.WIDTH || height != LcdProtocol.HEIGHT) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastAt < MIN_INTERVAL_MS) return
         if (!sending.compareAndSet(false, true)) {
             framesSkipped++
             return
         }
-        lastAt = now
+        lastAt = SystemClock.elapsedRealtime()
         buf.get(frame, LcdProtocol.HEADER_SIZE, LcdProtocol.PAYLOAD_SIZE)
         synchronized(lock) {
             hasFrame = true

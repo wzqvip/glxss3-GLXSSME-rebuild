@@ -370,6 +370,20 @@ ioOut("SET_CUR(commit)", VS_COMMIT, if (n >= 26) back else buildProbe(fr.index),
 **修法**：读线程改成每次 `bulkTransfer(ep, 16384)`，用 1 帧 + 1 chunk 的
 `rxBuf` 做字节流组帧（§6）。改完后 Pixel 上稳定 **29.7–30.4 fps**。
 
+**再改（2026-12-21）：异步多 URB**。同步 `bulkTransfer` 一次只有一个 URB 在途，两次调用之间端点空着，
+720p（每帧 ~84 个 16 KiB chunk）在 LG G850N 上只有 ~14 fps。现在 `uvc/AsyncBulkIn.kt` 同时挂
+12 个 64 KiB `UsbRequest`（Android 9+ 的 `queue(ByteBuffer)` 不限 16 KiB；更老系统 24 × 16 KiB），
+完成一个立刻重挂，组帧逻辑不变；初始化失败自动退回同步读。oplog：`UVC reader mode=async 12x64K`。
+
+| 档位（LG G850N） | 同步 16 KiB | 异步 12 × 64 KiB |
+|---|---|---|
+| 1280×720 | 13–15 fps，读线程 ~45% CPU | **24.9 fps**（setFov 重新 commit 后 29.3），读线程 ~31% |
+| 640×480 | ~20 fps | ~20 fps（这档固件本身就是 20 fps） |
+
+**720p 描述符的帧率列表**（`selected … intervals=` 日志）：
+`60, 58, 56, 55, 30, 28, 26, 25, 24, 23, 22, 21, 20`。这些不是真帧率，是固件的模式编号；
+原厂 FOV 三档用的是 30 / 25 / 26（见 [vendor-camera-pipeline.md](vendor-camera-pipeline.md) §4）。
+
 > 该上限与 "URB 尺寸 = frameSize+22" 不矛盾：460822 是**协议层面的逻辑帧长**，
 > 16 KiB 是**主机侧单次 USB 请求**的限制。两者一个用于组帧，一个用于读。
 
