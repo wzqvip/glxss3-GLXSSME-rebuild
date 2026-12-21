@@ -65,6 +65,24 @@ com.wzqvip.glxsscast
 2026-12-21 已整体删除（连同通知监听服务、`INTERNET` / 通知使用权权限、投屏 HUD 里的导航条）。
 需要时可从 git 历史（`e30fed8` 及之前）找回 `nav/` 与 `docs/nav-hud.md`。
 
+### 2.1.1 摄像头拍照 / 录像（2026-12-21）
+
+页面「摄像头（拍照 / 录像）」：点「打开摄像头」即自动启动 640×480 预览，下面两个按钮：
+
+| 功能 | 保存位置 | 实现 |
+|---|---|---|
+| 拍照 | 相册 `Pictures/GLXSS3/GLXSS3_yyyyMMdd_HHmmss_SSS.jpg`（JPEG q95） | `UvcCamera.snapshotBitmap()` 锁内复制 → `media/GallerySaver.savePhoto()` |
+| 录像 | 相册 `Movies/GLXSS3/…mp4`（H.264 + AAC） | `VideoRecorder` 录到私有目录 → 结束后 `GallerySaver.publishVideo()` 拷进 MediaStore 并删私有副本 |
+
+- **声音**：`record/AudioCapture.kt` 用 `AudioRecord` 录眼镜麦克风（`setPreferredDevice` 到 USB 麦克风），
+  AAC-LC 48 kHz 单声道；`record/Mux.kt` 等两路轨道都到齐再 `start()`，之前的样本先暂存，
+  不丢视频首个关键帧。没有录音权限/麦克风失败/2 s 内音频编码器无输出 → 自动退成只录视频，页面写明原因。
+- **方向**：预览开了「翻转 180°」时，照片按 180° 存，录像写 MP4 旋转标记（`setOrientationHint(180)`），与预览一致。
+- Android 10+ 走 MediaStore（`IS_PENDING` 写完再公开），不需要存储权限；Android 8/9 退回 App 私有目录。
+- Fn 键绑定「拍照」也走同一路径（存相册）；收起摄像头时若正在录摄像头，会自动停止并保存。
+- 档位列表不含 MJPEG（变长帧，当前定长组帧切不出来）和 < 1 fps 的静态拍照尺寸，见 [ch-uvc.md](ch-uvc.md)。
+- 实测（LG G850N）：录像 640×480 ≈ 26 fps、约 3 Mbps，音轨 `USB-Audio - LLVISION G25 Firmware · 48000 Hz`。
+
 ### 2.2 Android Auto 投屏（AA 画面 → 眼镜）
 
 把 **OpenHeadUnit 里跑着的 Android Auto 画面**投到眼镜上，并且能把我们的 HUD 叠在 AA 之上。

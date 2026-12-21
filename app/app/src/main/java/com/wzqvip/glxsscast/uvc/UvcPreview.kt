@@ -4,8 +4,6 @@ import android.graphics.Bitmap
 import android.util.Log
 import android.widget.ImageView
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Button
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
@@ -14,7 +12,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
-import java.io.File
 
 /**
  * Compose 侧的 UVC 预览/拍照零件。**不修改 MainActivity**，要用时在任意 Composable 里写：
@@ -36,7 +33,7 @@ import java.io.File
  *
  * UvcPreview(camera, Modifier.fillMaxWidth())
  * Text(status)
- * UvcCaptureButton(camera) { file -> status = "已保存 ${file.name}" }
+ * // 拍照：camera.snapshotBitmap() → GallerySaver.savePhoto(...)（见 MainActivity.takePhoto）
  * ```
  */
 
@@ -107,20 +104,4 @@ fun UvcPreview(
             it.rotation = if (flip180) 180f else 0f
         }
     )
-}
-
-/** 拍照按钮：把当前帧存成 PNG（app 专属目录，零权限） */
-@Composable
-fun UvcCaptureButton(
-    camera: UvcCamera,
-    modifier: Modifier = Modifier,
-    label: String = "拍照",
-    onSaved: (File) -> Unit = {}
-) {
-    Button(
-        onClick = { camera.saveSnapshot()?.let(onSaved) },
-        modifier = modifier
-    ) {
-        Text(label)
-    }
 }

@@ -517,10 +517,20 @@ class UvcCamera(private val ctx: Context) {
      * 默认帧率低于 [MIN_OPTION_FPS] 的档位不列出：本机描述符里 YV12 4128×3104 / 3264×2448
      * 报 0 fps、1280×960 报 0.1 fps——前两个是传感器静态拍照尺寸，未压缩一帧 12–19 MB，
      * USB 2.0 bulk 根本跑不成视频流；列出来只会让人点了没画面。
+     *
+     * MJPEG 档也不列：收流按「12 B header + 定长净荷」切帧，JPEG 帧长可变，切不出来
+     * （2026-12-21 实测选 MJPEG 4128×3104 → 0 帧、预览全白）。
      */
     private fun buildOptions(formats: List<FormatDesc>): List<StreamOption> {
         val out = ArrayList<StreamOption>()
         for (f in formats) {
+            if (f.mapping == PixelMapping.MJPEG) {
+                Oplog.logf(
+                    "UVC", "skip format MJPEG（%d 档）：变长帧，当前组帧不支持",
+                    f.frames.size
+                )
+                continue
+            }
             for (fr in f.frames) {
                 if (fr.fps < MIN_OPTION_FPS) {
                     Oplog.logf(
@@ -1491,24 +1501,34 @@ class UvcCamera(private val ctx: Context) {
     fun currentBitmap(): Bitmap? = lastBitmap
 
     /**
-     * 保存当前帧为 PNG 到 app 专属目录（无需任何权限）：
-     * `Android/data/<pkg>/files/Pictures/uvc/uvc_yyyyMMdd_HHmmss.png`
+     * 当前帧的一份**独立副本**（调用方负责 recycle），没有帧时返回 null。
+     *
+     * 在像素锁下复制：压缩 JPEG/PNG 要几十毫秒，期间读线程会继续往复用 Bitmap 里写，
+     * 直接拿 [currentBitmap] 去压缩可能存下半帧新、半帧旧的画面。
      */
-    fun saveSnapshot(): File? {
+    fun snapshotBitmap(): Bitmap? {
         val live = lastBitmap ?: return null
-        // 先在像素锁下复制一份：压 PNG 要几十毫秒，期间读线程会继续往复用 Bitmap 里写
-        val bmp = try {
+        return try {
             synchronized(live) { live.copy(Bitmap.Config.ARGB_8888, false) }
         } catch (t: Throwable) {
             Log.e(TAG, "snapshot copy failed", t)
             null
-        } ?: return null
+        }
+    }
+
+    /**
+     * 保存当前帧为 PNG 到 app 专属目录（无需任何权限）：
+     * `Android/data/<pkg>/files/Pictures/uvc/uvc_yyyyMMdd_HHmmss.png`
+     */
+    fun saveSnapshot(): File? {
+        val bmp = snapshotBitmap() ?: return null
         val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "uvc")
         if (!dir.exists() && !dir.mkdirs()) {
             Log.e(TAG, "cannot create $dir")
             return null
         }
-        val name = "uvc_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".png"
+        // 带毫秒：同一秒内连拍不会互相覆盖
+        val name = "uvc_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".png"
         val file = File(dir, name)
         return try {
             FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }

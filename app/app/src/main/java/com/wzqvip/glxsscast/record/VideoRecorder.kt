@@ -6,7 +6,6 @@ import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.os.Environment
 import android.util.Log
 import com.wzqvip.glxsscast.cast.CastFrameTap
@@ -40,7 +39,10 @@ enum class RecordSource(val label: String, val prefix: String) {
  *   rowStride/pixelStride，最稳）；不支持时退到 `COLOR_FormatYUV420SemiPlanar`(NV12)
  *   或 `COLOR_FormatYUV420Planar`(I420)，按紧排写入。
  * - 只有真正写出过样本（muxer 已 start）才保留文件；源无流（0 帧）时删掉空文件并报错。
- * - 文件：`getExternalFilesDir(Movies)/rec/<cast|uvc>_yyyyMMdd_HHmmss.mp4`
+ * - 可选音轨（[AudioCapture]：眼镜麦克风 → AAC），音视频经 [Mux] 合流；音频失败只录视频。
+ * - 可写旋转标记（`setOrientationHint`），播放器按它转正，不用逐帧转像素。
+ * - 文件：`getExternalFilesDir(Movies)/rec/<cast|uvc>_yyyyMMdd_HHmmss_SSS.mp4`
+ *   （录完由调用方用 `GallerySaver.publishVideo` 发布到相册）
  */
 class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
 
@@ -73,6 +75,10 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
     @Volatile var stoppedAtMs = 0L; private set
     @Volatile var colorFormat = 0; private set
     @Volatile var codecName = ""; private set
+    /** 本次录像是否带音轨（muxer 实际加了音频轨道） */
+    val hasAudio: Boolean get() = mux?.hasAudio == true
+    /** 音频说明（设备/采样率）或失败原因；不录音时为空 */
+    @Volatile var audioNote = ""; private set
 
     /** 录像时钟（从开始录制到现在的墙钟毫秒） */
     val elapsedMs: Long
@@ -106,6 +112,9 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
     @Volatile private var startLatch: CountDownLatch? = null
     private var thread: Thread? = null
     private var originNanos = 0L
+    @Volatile private var mux: Mux? = null
+    private var wantAudio = false
+    private var orientation = 0
 
     private var yuvBuf = ByteArray(0)
     private var inputPacketSize = 0
@@ -122,11 +131,8 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         val name: String
     )
 
-    /** 一次录像的 muxer 状态 */
+    /** 一次录像的视频 PTS 统计 */
     private class MuxState {
-        var muxer: MediaMuxer? = null
-        var track = -1
-        var started = false
         var firstPtsUs = -1L
         var lastPtsUs = -1L
     }
@@ -211,10 +217,15 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
     /**
      * 开始录像（会短暂阻塞，等编码器就绪，通常 < 300ms）。
      *
+     * @param withAudio 同时录眼镜麦克风（失败时自动退成只录视频，见 [audioNote]）
+     * @param rotationDegrees 写进 MP4 的旋转标记（0/90/180/270）
      * @return null = 成功；否则是失败原因
      */
     @Synchronized
-    fun start(src: RecordSource, w: Int, h: Int): String? {
+    fun start(
+        src: RecordSource, w: Int, h: Int,
+        withAudio: Boolean = false, rotationDegrees: Int = 0
+    ): String? {
         if (isRecording || running) return "已在录像"
         if (w <= 0 || h <= 0) return "无效分辨率 ${w}x$h"
         if ((w and 1) != 0 || (h and 1) != 0) return "分辨率必须是偶数: ${w}x$h"
@@ -223,7 +234,7 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         val base = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: ctx.filesDir
         val dir = File(base, "rec")
         if (!dir.exists() && !dir.mkdirs()) return "无法创建目录 $dir"
-        val name = src.prefix + "_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        val name = src.prefix + "_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".mp4"
         val file = File(dir, name)
 
         // ---- 重置状态 ----
@@ -240,6 +251,10 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         videoDurationUs = 0
         colorFormat = 0
         codecName = ""
+        audioNote = ""
+        wantAudio = withAudio
+        orientation = rotationDegrees
+        mux = null
         startedAtMs = System.currentTimeMillis()
         stoppedAtMs = 0
         originNanos = System.nanoTime()
@@ -319,18 +334,36 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
     private fun recordLoop(outFile: File) {
         val st = MuxState()
         var codec: MediaCodec? = null
+        var audio: AudioCapture? = null
+        var m: Mux? = null
         var fatal = ""
         try {
             val setup = openEncoder() ?: throw IllegalStateException(
                 startError.ifEmpty { "找不到可用的 H.264 编码器配置 ($width×$height)" }
             )
             codec = setup.codec
-            st.muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            m = Mux(outFile.absolutePath, orientation, wantAudio)
+            mux = m
+            if (wantAudio) {
+                val a = AudioCapture(ctx, m) { nowUs() }
+                if (a.start()) {
+                    audio = a
+                    audioNote = a.info
+                } else {
+                    audioNote = "无声音：" + a.error
+                    m.dropAudio()
+                }
+            }
             ready = true
             startLatch?.countDown()
 
             var lastFeedPts = 0L
             while (running) {
+                // 音频编码器 2 s 还没给出格式：放弃音轨，别让视频一直憋在暂存区
+                if (m.waitingForAudio() && System.currentTimeMillis() - m.videoAddedAtMs > 2000) {
+                    audioNote = "无声音：音频编码器无输出"
+                    m.dropAudio()
+                }
                 drain(codec, st, 0)
                 val frame = pollFrame(10)
                 if (frame == null) continue
@@ -360,18 +393,16 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
                 codec?.release()
             } catch (_: Throwable) {
             }
-            if (st.started) {
-                try {
-                    st.muxer?.stop()
-                } catch (t: Throwable) {
-                    Log.w(TAG, "muxer.stop failed", t)
-                }
+            // 先停音频（它会把 AAC 尾巴写进 muxer），再收 muxer
+            audio?.stop()
+            if (audio != null && audio.error.isNotEmpty()) audioNote = audio.info + "（" + audio.error + "）"
+            val muxOk = try {
+                m?.finish() == true
+            } catch (t: Throwable) {
+                Log.w(TAG, "mux finish failed", t)
+                false
             }
-            try {
-                st.muxer?.release()
-            } catch (_: Throwable) {
-            }
-            if (st.started && framesWritten > 0) {
+            if (muxOk && framesWritten > 0) {
                 videoDurationUs = (st.lastPtsUs - st.firstPtsUs).coerceAtLeast(0)
                 if (fatal.isNotEmpty()) lastError = fatal
             } else {
@@ -455,13 +486,8 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
             when {
                 idx == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
                 idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    if (!st.started) {
-                        val muxer = st.muxer ?: return false
-                        st.track = muxer.addTrack(codec.outputFormat)
-                        muxer.start()
-                        st.started = true
-                        Log.i(TAG, "muxer started: track=${st.track} ${codec.outputFormat}")
-                    }
+                    mux?.addVideo(codec.outputFormat)
+                    Log.i(TAG, "video format: ${codec.outputFormat}")
                 }
                 idx >= 0 -> {
                     try {
@@ -469,10 +495,7 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
                         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             info.size = 0
                         }
-                        if (buf != null && info.size > 0 && st.started) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            st.muxer?.writeSampleData(st.track, buf, info)
+                        if (buf != null && info.size > 0 && mux?.write(true, buf, info) == true) {
                             bytesWritten += info.size
                             framesWritten++
                             if (st.firstPtsUs < 0) st.firstPtsUs = info.presentationTimeUs

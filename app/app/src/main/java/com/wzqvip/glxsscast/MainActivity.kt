@@ -60,6 +60,7 @@ import com.wzqvip.glxsscast.diag.Oplog
 import com.wzqvip.glxsscast.lcd.LcdControl
 import com.wzqvip.glxsscast.lcd.LcdProtocol
 import com.wzqvip.glxsscast.lcd.ProductInfo
+import com.wzqvip.glxsscast.media.GallerySaver
 import com.wzqvip.glxsscast.record.RecordSource
 import com.wzqvip.glxsscast.record.VideoRecorder
 import com.wzqvip.glxsscast.settings.HidAction
@@ -201,6 +202,8 @@ class MainActivity : ComponentActivity() {
     private var recSource by mutableStateOf(RecordSource.CAST)
     private var recInfo by mutableStateOf("未录像")
     private var recPath by mutableStateOf("")
+    /** 摄像头卡片里显示的「最近保存」一行（照片/录像存到相册的位置） */
+    private var lastMedia by mutableStateOf("")
 
     // ---- 音频增强 ----
     private var micDevices by mutableStateOf<List<String>>(emptyList())
@@ -1697,11 +1700,7 @@ class MainActivity : ComponentActivity() {
             Oplog.logf("HID", "button %s → %s", e.javaClass.simpleName, action.id)
             when (action) {
                 HidAction.NONE -> status = "Fn 按键（未绑定动作）"
-                HidAction.SNAPSHOT -> launchSafe {
-                    val f = withContext(Dispatchers.IO) { activeUvc?.saveSnapshot() }
-                    status = if (f != null) "Fn 单击：已拍照 ${f.absolutePath}"
-                    else "Fn 单击：拍照失败（UVC 没有帧 / 未打开摄像头）"
-                }
+                HidAction.SNAPSHOT -> takePhoto("Fn 单击：")
                 HidAction.CAST_TOGGLE -> {
                     if (com.wzqvip.glxsscast.cast.CastService.running) {
                         stopCastService()
@@ -1963,17 +1962,23 @@ class MainActivity : ComponentActivity() {
         return (sz.first / 2 * 2).coerceAtLeast(16) to (sz.second / 2 * 2).coerceAtLeast(16)
     }
 
-    private fun startRecording() {
+    private fun startRecording(src: RecordSource = recSource) {
         if (recorder.isRecording) return
-        val src = recSource
+        recSource = src
         val (w, h) = recordSize(src)
         if (src == RecordSource.CAST && !com.wzqvip.glxsscast.cast.CastService.running) {
             status = "投屏未运行：录像会开始但没有帧（先「开始投屏」）"
         }
         if (src == RecordSource.UVC && activeUvc?.isRunning != true) {
-            status = "UVC 未出流：录像会开始但没有帧（先「打开摄像头 / 枚举启动」）"
+            status = "UVC 未出流：录像会开始但没有帧（先「打开摄像头」）"
         }
-        val err = recorder.start(src, w, h)
+        // 摄像头录像带眼镜麦克风；预览翻转 180° 时写旋转标记，播放方向与预览一致
+        val isUvc = src == RecordSource.UVC
+        val err = recorder.start(
+            src, w, h,
+            withAudio = isUvc,
+            rotationDegrees = if (isUvc && uvcFlip180) 180 else 0
+        )
         if (err != null) {
             recInfo = "录像启动失败: $err"
             status = "录像启动失败: $err"
@@ -1986,10 +1991,15 @@ class MainActivity : ComponentActivity() {
         }
         recPath = recorder.outputFile?.absolutePath ?: ""
         recInfo = "● REC 0.0s"
-        status = "开始录像：${src.label} ${w}×$h"
+        status = "开始录像：${src.label} ${w}×$h" +
+            if (recorder.audioNote.isNotEmpty()) " · ${recorder.audioNote}" else ""
     }
 
-    private fun stopRecording() {
+    /**
+     * 停止录像。[publish] = true 时把 MP4 发布到相册 `Movies/GLXSS3`（压力测试传 false，
+     * 不往相册里塞测试文件）。
+     */
+    private fun stopRecording(publish: Boolean = true) {
         if (com.wzqvip.glxsscast.cast.CastService.frameTap === recorder) {
             com.wzqvip.glxsscast.cast.CastService.frameTap = null
         }
@@ -2007,7 +2017,50 @@ class MainActivity : ComponentActivity() {
         } else {
             "未产生文件: " + recorder.lastError.ifEmpty { "没有帧" }
         }
-        status = if (size > 0) "录像已保存：$recPath（${size / 1024} KB）" else recInfo
+        if (size <= 0 || f == null) {
+            status = recInfo
+            return
+        }
+        if (!publish) {
+            status = "录像已保存：$recPath（${size / 1024} KB）"
+            return
+        }
+        val audio = if (recorder.hasAudio) "有声音" else recorder.audioNote.ifEmpty { "无声音" }
+        launchSafe {
+            val saved = withContext(Dispatchers.IO) { GallerySaver.publishVideo(this@MainActivity, f) }
+            if (saved != null) {
+                recPath = saved.label
+                lastMedia = "录像 → ${saved.label}（${size / 1024} KB，$audio）"
+                status = "录像已保存：${saved.label}"
+            } else {
+                status = "录像发布到相册失败，文件在 $recPath"
+            }
+        }
+    }
+
+    /** 拍照：当前 UVC 帧 → JPEG → 相册 `Pictures/GLXSS3`（方向与预览一致） */
+    private fun takePhoto(prefix: String = "") {
+        val cam = activeUvc
+        if (cam == null || !cam.isRunning) {
+            status = prefix + "拍照失败：摄像头没开（先「打开摄像头」）"
+            return
+        }
+        launchSafe {
+            val saved = withContext(Dispatchers.IO) {
+                val bmp = cam.snapshotBitmap() ?: return@withContext null
+                try {
+                    GallerySaver.savePhoto(this@MainActivity, bmp, uvcFlip180)
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            if (saved != null) {
+                lastMedia = "照片 → ${saved.label}（${saved.bytes / 1024} KB）"
+                status = prefix + "已拍照：${saved.label}"
+            } else {
+                status = prefix + "拍照失败（还没有画面 / 写相册失败，见 oplog）"
+            }
+        }
     }
 
     /** 录像状态栏文字（UI 每 300ms 轮询） */
@@ -2129,7 +2182,7 @@ class MainActivity : ComponentActivity() {
                 }
             } finally {
                 if (autoRec) {
-                    runCatching { stopRecording() }
+                    runCatching { stopRecording(publish = false) }
                 }
                 if (stressCancelled) {
                     stressInfo = "压力测试已取消（已录帧数 ${recorder.framesWritten - rec0}）"
@@ -2541,7 +2594,7 @@ class MainActivity : ComponentActivity() {
                     ) { Text("读取真实固件版本") }
 
                     HorizontalDivider()
-                    Text("UVC 摄像头", style = MaterialTheme.typography.titleSmall)
+                    Text("摄像头（拍照 / 录像）", style = MaterialTheme.typography.titleSmall)
                     Button(
                         onClick = {
                             showUvc = !showUvc
@@ -2552,14 +2605,24 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (showUvc) "收起摄像头" else "打开摄像头（UVC）") }
+                    ) { Text(if (showUvc) "收起摄像头" else "打开摄像头") }
 
                     if (showUvc) {
                         val cam = com.wzqvip.glxsscast.uvc.rememberUvcCamera()
                         // 录像 / 压力测试要直接挂到这台相机上（预览监听器不受影响）
                         DisposableEffect(cam) {
                             activeUvc = cam
-                            onDispose { if (activeUvc === cam) activeUvc = null }
+                            onDispose {
+                                // 摄像头没了还在录 = 后面全是空帧：顺手停掉并存到相册
+                                if (recorder.isRecording && recorder.source == RecordSource.UVC) {
+                                    runCatching { stopRecording() }
+                                }
+                                if (activeUvc === cam) activeUvc = null
+                            }
+                        }
+                        // 打开即出画面（以前要再点一次「枚举/启动」）
+                        androidx.compose.runtime.LaunchedEffect(cam) {
+                            if (usb.isOpen && !cam.isRunning) startUvc(cam)
                         }
                         Column(Modifier.fillMaxWidth().padding(4.dp)) {
                             com.wzqvip.glxsscast.uvc.UvcPreview(
@@ -2594,18 +2657,74 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
+                            val recUvc = recorder.isRecording && recorder.source == RecordSource.UVC
                             Row(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                com.wzqvip.glxsscast.uvc.UvcCaptureButton(cam, Modifier.weight(1f)) { f ->
-                                    status = "已保存: " + f.absolutePath
-                                }
                                 Button(
-                                    onClick = { startUvc(cam) },
+                                    onClick = { takePhoto() },
                                     modifier = Modifier.weight(1f)
-                                ) { Text("枚举/启动") }
+                                ) { Text("拍照") }
+                                Button(
+                                    onClick = {
+                                        if (recUvc) {
+                                            stopRecording()
+                                        } else if (recorder.isRecording) {
+                                            status = "正在录投屏画面，先在「录像」里停止"
+                                        } else if (!cam.isRunning) {
+                                            status = "摄像头还没出画面，稍等或点「重新启动」"
+                                        } else {
+                                            startRecording(RecordSource.UVC)
+                                        }
+                                    },
+                                    colors = if (recUvc) {
+                                        androidx.compose.material3.ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error
+                                        )
+                                    } else {
+                                        androidx.compose.material3.ButtonDefaults.buttonColors()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(if (recUvc) "■ 停止录像" else "● 录像") }
                             }
+                            if (recUvc) {
+                                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    Box(
+                                        Modifier
+                                            .background(Color.Red, CircleShape)
+                                            .size(10.dp)
+                                    )
+                                    androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
+                                    Text(
+                                        recInfo,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                if (recorder.audioNote.isNotEmpty()) {
+                                    Text(
+                                        "声音：" + recorder.audioNote,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                            if (lastMedia.isNotEmpty()) {
+                                Text(
+                                    "最近保存：$lastMedia",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            Text(
+                                "照片存到相册 Pictures/GLXSS3，录像存到 Movies/GLXSS3（带眼镜麦克风声音）；" +
+                                    "Fn 键也可以绑定「拍照」「录像」。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { startUvc(cam) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("重新启动摄像头") }
 
                             // ---- 分辨率/格式下拉（来自设备描述符） ----
                             val selLabel = uvcSelected?.label
@@ -2621,7 +2740,7 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     if (uvcOptions.isEmpty()) {
                                         DropdownMenuItem(
-                                            text = { Text("先点「枚举/启动」读取设备档位") },
+                                            text = { Text("摄像头启动后才有档位（点「重新启动摄像头」）") },
                                             onClick = { uvcMenuOpen = false },
                                             enabled = false
                                         )
@@ -2651,7 +2770,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                     status = if (cam.startRawDump(f, 30))
                                         "正在抓 30 个 URB → " + f.absolutePath
-                                    else "抓包失败（先点「枚举/启动」）"
+                                    else "抓包失败（摄像头未出流）"
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("抓原始 UVC 字节（诊断）") }
