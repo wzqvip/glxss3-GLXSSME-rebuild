@@ -86,6 +86,21 @@ class UvcCamera(private val ctx: Context) {
         /** 档位列表只列默认帧率不低于此值的档位（见 buildOptions） */
         private const val MIN_OPTION_FPS = 1f
 
+        /** 超过这个像素数的档位只用于拍照（USB 2.0 只能给到 2–3 fps，也超过编码器常见上限） */
+        private const val STILL_ONLY_PIXELS = 1920 * 1080
+
+        /** 拍照切到高分辨率后取第几帧（前面的留给曝光 / 白平衡 / 对焦收敛）；超时就用已收到的最后一帧 */
+        private const val STILL_FRAMES = 3
+        private const val STILL_TIMEOUT_MS = 4000L
+
+        private const val POWER_OFF_MS = 100L
+
+        /** 720p@30 YV12 = 41.5 MB/s 是实测能稳定跑的上限 */
+        private const val MAX_STREAM_BPS = 43_000_000.0
+        /** 换尺寸时开电后的等待（原厂 startCamera 固定睡 1 s）；0 = 不断电（调试对照用） */
+        @Volatile var powerCycleMs = 1000L
+
+
         /** 目标分辨率（厂商日志实测） */
         const val TARGET_W = 640
         const val TARGET_H = 480
@@ -200,6 +215,9 @@ class UvcCamera(private val ctx: Context) {
         val label: String
             get() = "$formatName  ${width}×${height} @${String.format(Locale.US, "%.0f", fps)}fps"
 
+        /** 只用于拍照，不能当预览/录像档位 */
+        val stillOnly: Boolean get() = width * height > STILL_ONLY_PIXELS
+
         fun matches(formatName: String, w: Int, h: Int): Boolean =
             this.formatName.equals(formatName, ignoreCase = true) && width == w && height == h
     }
@@ -217,8 +235,19 @@ class UvcCamera(private val ctx: Context) {
     private var parsedFormats: List<FormatDesc> = emptyList()
     @Volatile private var selectedOption: StreamOption? = null
 
-    /** 设备描述符里可选的档位（需先 [prepare] 成功） */
-    fun options(): List<StreamOption> = optionList
+    /**
+     * 可选的预览/录像档位（需先 [prepare] 成功）。只列 USB 2.0 带得动的（≤ [MAX_STREAM_BPS]），
+     * 结果和原厂 App 一样是 1280×720 和 640×480。带不动的档位不只是掉帧：固件的发送队列堵满后
+     * 媒体流水线会卡死，只能复位（1920×1080@30、1280×960@30 实测都是几秒内卡死；
+     * 1080p@23 不卡但只有约 7 fps）。
+     */
+    fun options(): List<StreamOption> = optionList.filter {
+        !it.stillOnly && estimateFrameBytes(it.mapping, it.width, it.height) * it.fps.toDouble() <= MAX_STREAM_BPS
+    }
+
+    /** 拍照用的高分辨率档位（3264×2448 / 4128×3104），从小到大 */
+    fun stillOptions(): List<StreamOption> =
+        optionList.filter { it.stillOnly }.sortedBy { it.width * it.height }
 
     /** 当前实际在用的档位 */
     fun currentOption(): StreamOption? = selectedOption
@@ -240,6 +269,32 @@ class UvcCamera(private val ctx: Context) {
      * （现象：commit 成功、只来一个坏 URB，然后就再也收不到数据）。
      */
     private var altSelected = false
+
+    /**
+     * 固件里**正在出流**的尺寸，null = 摄像头没开。这是设备的状态，不是本对象的：App 被杀时
+     * 摄像头还在跑，所以存盘；键里带开机次数和 /dev 路径，设备重新枚举后自动失效。
+     */
+    private var committedSize: Pair<Int, Int>?
+        get() {
+            val p = statePrefs.getString("committed", null)?.split("|") ?: return null
+            if (p.size != 3 || p[0] != deviceKey()) return null
+            return (p[1].toIntOrNull() ?: return null) to (p[2].toIntOrNull() ?: return null)
+        }
+        set(v) {
+            statePrefs.edit().apply {
+                if (v == null) remove("committed") else putString("committed", "${deviceKey()}|${v.first}|${v.second}")
+            }.commit()
+        }
+    private val statePrefs = ctx.getSharedPreferences("uvc_state", Context.MODE_PRIVATE)
+    private fun deviceKey(): String {
+        val boot = android.provider.Settings.Global.getInt(
+            ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 0
+        )
+        return "$boot:${device?.deviceName}"
+    }
+
+    /** 换档 / 停流 / 切视场都是多步 USB 序列，不能交错（两次断电重开叠在一起会卡死固件） */
+    private val streamLock = Any()
 
     // ---- 线程 ----
     @Volatile private var running = false
@@ -264,14 +319,24 @@ class UvcCamera(private val ctx: Context) {
     private var lastRawH = 0
     private var lastRawUFirst = false
 
+    /** 非 null = 正在高清拍照（见 [captureStill]） */
+    @Volatile private var stillLatch: java.util.concurrent.CountDownLatch? = null
+    private val stillBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    val isCapturingStill: Boolean get() = stillBusy.get()
+
+    /** [select] 会把 LCD 显示模式切回 1；眼镜正在显示内容的一方在这里切回 2 */
+    @Volatile var onDisplayModeReset: (() -> Unit)? = null
+
+    /** 当前 FOV 档位（重新选档位后固件回到 0） */
+    @Volatile var fovLevel = 0; private set
+
     // ---- 帧缓冲/统计 ----
+    @Volatile private var lastFrameAt = 0L
     private var frameBuf = ByteArray(0)
     private var frameLen = 0
     @Volatile private var inSync = false
     @Volatile private var unalignedDrop = 0
     private var transferBuf = ByteArray(0)
-    /** 字节流组帧缓冲：1 帧 + 1 个 chunk（header 可能跨 chunk） */
-    private var rxBuf = ByteArray(0)
     /** 单帧净荷（不含 UVC header），640x480 YV12 = 460800 */
     private var frameSize = 0
     /** URB 尺寸 = frameSize + URB_SLACK（对齐原厂 460822） */
@@ -592,7 +657,9 @@ class UvcCamera(private val ctx: Context) {
      * 应用一个档位（null = 默认 640×480 优先）。
      * 会重新 probe/commit 并重建收发缓冲，但**不**启动读线程。
      */
-    fun select(want: StreamOption? = null): Boolean {
+    fun select(want: StreamOption? = null): Boolean = synchronized(streamLock) { selectLocked(want) }
+
+    private fun selectLocked(want: StreamOption?): Boolean {
         val c = conn ?: run {
             lastError = "not prepared"
             return false
@@ -633,12 +700,35 @@ class UvcCamera(private val ctx: Context) {
             fr.intervals.joinToString(",") { if (it > 0) "%.1f".format(1e7 / it) else "?" }
         )
 
+        // 4.5) 换尺寸规则（2026-12-21 真机对照实验，见 docs/vendor-camera-pipeline.md §5）：
+        //  - 一般换档：先断电重开。直接 commit 会让固件继续吐旧帧，720p→1080p 还会把媒体流水线
+        //    卡死，只能复位重灌固件；
+        //  - 640×480 → 拍照档：反过来**不能**断电，断电后一帧都不出（原厂也只在 4:3 预览下直接切）。
+        val size = fr.width to fr.height
+        val prevSize = committedSize
+        val toStill = prevSize == (TARGET_W to TARGET_H) && fr.width * fr.height > STILL_ONLY_PIXELS
+        //  - 摄像头没在出流时不要断电：刚灌完固件就关/开一次电，只出 1 帧就卡死。
+        if (powerCycleMs > 0 && prevSize != null && prevSize != size && !toStill) {
+            val off = LcdControl.vendorXuSwitch(c, false)
+            safeSleep(POWER_OFF_MS)
+            val on = LcdControl.vendorXuSwitch(c, true)
+            safeSleep(powerCycleMs)
+            Oplog.logf("UVC", "power cycle %s -> %s off=%b on=%b wait=%d", prevSize, size, off, on, powerCycleMs)
+        }
+
         // 5) 原厂 vendor 前置序列（显示模式 / LCD 状态读 + XU 0x0d0d 相机开关）
         //    必须在 probe 之前（Frida 抓包 re/liangliang/uvc40.txt 94–101 行）
         vendorPreProbe(c)
+        // 上面这步把 LCD 切回了待机显示模式：眼镜正在显示 HUD / 摄像头画面时要切回来
+        try {
+            onDisplayModeReset?.invoke()
+        } catch (t: Throwable) {
+            Oplog.logf("UVC", "onDisplayModeReset 异常 %s", t.message)
+        }
 
         // 6) probe / commit
         if (!probeAndCommit(c, alt.id, f, fr)) return false
+        committedSize = size
 
         // 7) 原厂 commit 之后再写两次 XU 0x0606（抓包 130–131 行）
         vendorPostCommit(c)
@@ -652,7 +742,6 @@ class UvcCamera(private val ctx: Context) {
         urbSize = frameSize + URB_SLACK
         frameBuf = ByteArray(frameSize + 64)
         transferBuf = ByteArray(max(BULK_CHUNK, ASYNC_CHUNK))
-        rxBuf = ByteArray(frameSize + MAX_HDR + max(BULK_CHUNK, ASYNC_CHUNK) + 64)
         frameLen = 0
         invalidStreak = 0
         invalidTotal = 0
@@ -661,6 +750,7 @@ class UvcCamera(private val ctx: Context) {
         lastHdrInfo = -1
         bmpPool.fill(null)
         lastBitmap = null
+        fovLevel = 0
         selectedOption = StreamOption(
             formatName = f.name,
             mapping = f.mapping,
@@ -672,9 +762,73 @@ class UvcCamera(private val ctx: Context) {
             maxFrameSize = fr.maxFrameSize,
             interval = fr.defaultInterval
         )
+        applyControls()
         Log.i(TAG, "buffers: frameSize=$frameSize urbSize=$urbSize")
         Log.i(TAG, "negotiated: ${negotiatedInfo()}")
         return true
+    }
+
+    // ---- 测光 / 防频闪 ----
+    @Volatile private var aeMode: AeMode? = null
+    @Volatile private var antibanding: Antibanding? = null
+
+    /** 设置测光和防频闪；没出流时先记下，下次 [select] 后自动发给摄像头 */
+    fun setControls(ae: AeMode, ab: Antibanding): Boolean {
+        aeMode = ae
+        antibanding = ab
+        return applyControls()
+    }
+
+    private fun applyControls(): Boolean {
+        val c = conn ?: return false
+        val a = aeMode?.let { CameraXu.setAe(c, it) } ?: true
+        val b = antibanding?.let { CameraXu.setAntibanding(c, it) } ?: true
+        return a && b
+    }
+
+    /**
+     * 高清拍照（原厂 `takePicture` 的做法）：640×480 → [opt]（3264×2448 / 4128×3104 @10）→ 取一帧
+     * → 切回原来的档位和视场。固件只接受从 640×480 直接切到拍照档，所以别的档位要先绕一步。
+     * 预览停在上一帧。阻塞，必须在后台线程调用；录像时不要用（会中断录像画面）。
+     */
+    fun captureStill(opt: StreamOption): Bitmap? {
+        val prev = selectedOption ?: return null
+        val base = optionList.firstOrNull { it.matches(prev.formatName, TARGET_W, TARGET_H) } ?: return null
+        if (!stillBusy.compareAndSet(false, true)) return null
+        val t0 = SystemClock.elapsedRealtime()
+        val fov = fovLevel
+        /** 切到 [o] 并等 [frames] 帧；返回是否至少来了一帧 */
+        fun switchTo(o: StreamOption, frames: Int, timeoutMs: Long): Boolean {
+            val latch = java.util.concurrent.CountDownLatch(frames)
+            stillLatch = latch
+            if (!restartStream(o)) return false
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            return latch.count < frames
+        }
+        var bmp: Bitmap? = null
+        var tFrame = 0L
+        try {
+            val ready = (prev.width == TARGET_W && prev.height == TARGET_H) || switchTo(base, 2, 3000)
+            if (ready && switchTo(opt, STILL_FRAMES, STILL_TIMEOUT_MS)) {
+                tFrame = SystemClock.elapsedRealtime() - t0
+                stopStream(powerOff = false)
+                bmp = rawSnapshot()
+                if (bmp != null && (bmp.width != opt.width || bmp.height != opt.height)) {
+                    bmp.recycle()
+                    bmp = null
+                }
+            }
+        } finally {
+            stillLatch = null
+            val back = restartStream(prev)
+            if (back && fov != 0) setFov(fov)
+            Oplog.logf(
+                "UVC", "still %dx%d -> %b frame=%dms total=%dms restore=%b fov=%d",
+                opt.width, opt.height, bmp != null, tFrame, SystemClock.elapsedRealtime() - t0, back, fov
+            )
+            stillBusy.set(false)
+        }
+        return bmp
     }
 
     /**
@@ -689,7 +843,9 @@ class UvcCamera(private val ctx: Context) {
      *
      * @return null 成功，否则失败原因
      */
-    fun setFov(level: Int): String? {
+    fun setFov(level: Int): String? = synchronized(streamLock) { setFovLocked(level) }
+
+    private fun setFovLocked(level: Int): String? {
         val c = conn ?: return "摄像头未打开"
         val alt = vsAlt ?: return "no VS interface"
         val f = format ?: return "未选档位"
@@ -729,21 +885,26 @@ class UvcCamera(private val ctx: Context) {
             "UVC", "setFov level=%d %dx%d fps=%d interval=%d probe=%d back=%d(interval=%d) commit=%d",
             level, fr.width, fr.height, fps, interval, p, n, if (n >= 8) u32(back, 4).toInt() else -1, cm
         )
-        return if (p < 0 || cm < 0) "probe/commit 失败 ($p/$cm)" else null
+        if (p < 0 || cm < 0) return "probe/commit 失败 ($p/$cm)"
+        fovLevel = level
+        return null
     }
 
     /**
      * 换档位并重启取流（UI 下拉选择后调用）。
      * 复用当前 USB 连接：先停读线程 → 切回 alt0 → 重新 probe/commit 新档位 → 重新开始取流。
      */
-    fun restartStream(want: StreamOption? = null): Boolean {
+    fun restartStream(want: StreamOption? = null): Boolean = synchronized(streamLock) { restartLocked(want) }
+
+    private fun restartLocked(want: StreamOption?): Boolean {
         val dev = device ?: run {
             lastError = "not prepared"
             return false
         }
         // stop() 不会 close 共享连接；记住它，重新 probe 失败时也复用它（不要新开第二个 fd）
         val reuse = conn
-        stop()
+        // 换档时不在这里关电：要不要断电由 select 按尺寸规则决定（切拍照档不能断电）
+        stopStream(powerOff = false)
         lastError = null
         // 先复用现有连接重新 probe；失败再彻底重开（部分固件在 alt 切换后需要新 fd）
         if (select(want)) {
@@ -1120,27 +1281,14 @@ class UvcCamera(private val ctx: Context) {
                             }
                             0x05, 0x07 -> { // VS_FRAME_UNCOMPRESSED / VS_FRAME_MJPEG
                                 val owner = cur
-                                if (owner != null && i + 25 < raw.size) {
-                                    val fi = raw[i + 3].toInt() and 0xff
-                                    val w = (raw[i + 5].toInt() and 0xff) or ((raw[i + 6].toInt() and 0xff) shl 8)
-                                    val h = (raw[i + 7].toInt() and 0xff) or ((raw[i + 8].toInt() and 0xff) shl 8)
-                                    val maxFrame = u32(raw, i + 17).toInt()
-                                    val defInt = u32(raw, i + 21).toInt()
-                                    val type2 = raw[i + 25].toInt() and 0xff
-                                    val intervals = ArrayList<Int>()
-                                    if (type2 == 0) {
-                                        // 连续区间：dwMinFrameInterval / dwMaxFrameInterval / Step
-                                        if (i + 29 < raw.size) intervals.add(u32(raw, i + 26).toInt())
-                                        if (i + 33 < raw.size) intervals.add(u32(raw, i + 30).toInt())
-                                    } else {
-                                        for (k in 0 until type2) {
-                                            val off = i + 26 + 4 * k
-                                            if (off + 3 < raw.size) intervals.add(u32(raw, off).toInt())
-                                        }
+                                if (owner != null) {
+                                    FrameDescriptor.parse(raw, i, len)?.let {
+                                        // 1080p 描述符默认 30 fps，但原厂 libUVCCamera 只按 23 fps 开
+                                        val fps23 = 10_000_000 / 23
+                                        owner.frames.add(
+                                            if (it.width == 1920 && fps23 in it.intervals) it.copy(defaultInterval = fps23) else it
+                                        )
                                     }
-                                    owner.frames.add(
-                                        FrameDesc(fi, w, h, maxFrame, defInt, intervals)
-                                    )
                                 }
                             }
                         }
@@ -1214,17 +1362,13 @@ class UvcCamera(private val ctx: Context) {
      * - **整帧只有一个 header**，且 `bmHeaderInfo` bit1(EOF)=1（`0c 0f|0e ...`）；
      * - header 之后是连续净荷，后续 16 KB 块里没有 header（首字节就是亮度值）。
      *
-     * 组帧规则：
-     * 1. 未同步时在字节流里找 header（`0x0C` + EOF + PTS/SCR 自洽），丢弃之前的半帧；
-     * 2. 同步后每 `hdrLen + frameSize` 字节交一帧；
-     * 3. 交帧后校验下一帧起点仍是合法 header，不合法就重新同步（防止永久错位）。
+     * 组帧规则见 [FrameAssembler]：短包 = 帧边界，长度不对的整帧丢掉。
      */
     private fun readLoop(c: UsbDeviceConnection, ep: UsbEndpoint) {
         val buf = transferBuf
-        val rx = rxBuf
-        var rxLen = 0
-        var synced = false
-        var discarding = 0L
+        val startedAt = SystemClock.elapsedRealtime()
+        var goodAt = startedAt
+        var droppedAtGood = 0L
         var timeouts = 0
         var fastFails = 0
         var lastLog = 0L
@@ -1236,6 +1380,7 @@ class UvcCamera(private val ctx: Context) {
             null
         }
         Oplog.logf("UVC", "reader mode=%s", if (async != null) "async ${ASYNC_DEPTH}x${ASYNC_CHUNK / 1024}K" else "sync")
+        val asm = FrameAssembler(frameSize, if (async != null) ASYNC_CHUNK else BULK_CHUNK, ::headerOk)
         // 整个读循环再兜一层 Throwable：设备拔出后 bulkTransfer / append / dumpUrb 都可能抛，
         // 后台线程的未捕获异常在 Android 上会杀掉整个进程（= 闪退）。
         try {
@@ -1268,6 +1413,9 @@ class UvcCamera(private val ctx: Context) {
                 if (timeouts == 3) {
                     Log.w(TAG, "no UVC data yet (${BULK_TIMEOUT}ms timeout) — device idle?")
                     Oplog.logf("UVC", "bulk-in timeout x3 (no data, chunk=%d)", buf.size)
+                    if (stillLatch == null) {
+                        listener?.onError("摄像头 3 秒没有数据。先点「重新启动摄像头」；还不行就点「复位眼镜」（不用拔线）。")
+                    }
                 }
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastLog >= 3000) {
@@ -1277,74 +1425,38 @@ class UvcCamera(private val ctx: Context) {
                 if (fast) safeSleep(20)
                 continue
             }
-            if (n == 0) {
-                safeSleep(10)
-                continue
-            }
             timeouts = 0
             fastFails = 0
             dumpUrb(buf, n)
 
-            if (rxLen + n > rx.size) {
-                // 理论不会发生（缓冲按 1 帧 + 1 chunk 分配）；真溢出就丢半帧重新同步
-                Log.w(TAG, "rx buffer overflow (rxLen=$rxLen n=$n) → resync")
-                rxLen = 0
-                synced = false
-            }
-            System.arraycopy(buf, 0, rx, rxLen, n)
-            rxLen += n
-
-            var pos = 0
-            while (true) {
-                if (!synced) {
-                    var i = pos
-                    var found = -1
-                    while (i + MAX_HDR <= rxLen) {
-                        val l = rx[i].toInt() and 0xff
-                        if (l in 2..MAX_HDR && headerOk(rx, i, l)) { found = i; break }
-                        i++
-                    }
-                    if (found < 0) {
-                        // 保留末尾 <MAX_HDR 字节（header 可能跨 chunk）
-                        pos = max(pos, rxLen - (MAX_HDR - 1))
-                        break
-                    }
-                    discarding += (found - pos)
-                    unalignedDrop += (found - pos)
-                    pos = found
-                    synced = true
-                    inSync = true
-                }
-                if (rxLen - pos < MAX_HDR) break
-                val hdrLen = rx[pos].toInt() and 0xff
-                if (!headerOk(rx, pos, hdrLen)) {
-                    synced = false
-                    discarding++
-                    pos++
-                    continue
-                }
-                val need = hdrLen + frameSize
-                if (rxLen - pos < need) break
-                // 一帧到齐：整块拷进 frameBuf（deliver() 会按 frameSize 解码）
+            if (asm.feed(buf, n)) {
                 if (frameBuf.size < frameSize) frameBuf = ByteArray(frameSize + 64)
-                System.arraycopy(rx, pos + hdrLen, frameBuf, 0, frameSize)
+                System.arraycopy(asm.buf, asm.hdrLen, frameBuf, 0, frameSize)
                 frameLen = frameSize
-                lastHdrLen = hdrLen
-                lastHdrInfo = rx[pos + 1].toInt() and 0xff
+                lastHdrLen = asm.hdrLen
+                lastHdrInfo = asm.buf[1].toInt() and 0xff
                 invalidStreak = 0
-                discarding = 0
+                if (!inSync) {
+                    inSync = true
+                    Oplog.logf(
+                        "UVC", "first frame after %dms, dropped=%d stale (last %d B, want %d)",
+                        SystemClock.elapsedRealtime() - startedAt, asm.dropped, asm.lastDropLen, frameSize + MAX_HDR
+                    )
+                }
+                goodAt = SystemClock.elapsedRealtime()
+                droppedAtGood = asm.droppedBytes
                 deliverSafe()
-                pos += need
             }
-            if (pos > 0) {
-                System.arraycopy(rx, pos, rx, 0, rxLen - pos)
-                rxLen -= pos
-            }
+            unalignedDrop = asm.droppedBytes.toInt()
 
-            if (discarding > 4L * 1024 * 1024 && !invalidReported) {
+            // 一直有数据但 5 s 没有一帧长度/header 合法（换档后的旧帧通常 1 s 内就过去）
+            if (asm.droppedBytes - droppedAtGood > 4L * 1024 * 1024 && !invalidReported &&
+                SystemClock.elapsedRealtime() - goodAt > 5000
+            ) {
                 invalidReported = true
                 invalidTotal++
-                val msg = "眼镜在发没有合法 UVC header 的数据流（已丢弃 ${discarding / 1024} KB）：" +
+                Oplog.logf("UVC", "bad frames: dropped=%d last=%d B want=%d", asm.dropped, asm.lastDropLen, frameSize + MAX_HDR)
+                val msg = "眼镜在发长度不对的画面数据（已丢弃 ${asm.droppedBytes / 1024} KB）：" +
                     "固件媒体流水线可能已卡死。请拔插眼镜 USB —— App 会自动重灌固件" +
                     "（03E7:2150 → 2E09:0030）；若没自动重灌，等设备出现后用「加载固件」。"
                 Log.e(TAG, msg)
@@ -1503,6 +1615,13 @@ class UvcCamera(private val ctx: Context) {
                 lastRawH = h
                 lastRawUFirst = uFirst
             }
+            // 高清拍照期间预览停在上一帧：8MP 上传到 GPU 没有意义，还会把录像/眼镜尺寸搅乱
+            stillLatch?.let {
+                it.countDown()
+                Oplog.logf("UVC", "still frame %dx%d left=%d", w, h, it.count)
+                countFrame(f, w, h)
+                return
+            }
             g.submit(frameBuf, len, w, h, uFirst)
             countFrame(f, w, h)
             // 只有还挂着 Bitmap 消费者（实验录像旁路）时才走 CPU 转换
@@ -1546,6 +1665,7 @@ class UvcCamera(private val ctx: Context) {
 
     /** 帧率统计（每秒刷新，每 5 秒进一次 oplog） */
     private fun countFrame(f: FormatDesc, w: Int, h: Int) {
+        lastFrameAt = SystemClock.elapsedRealtime()
         framesInWindow++
         totalFrames++
         val now = System.currentTimeMillis()
@@ -1631,6 +1751,8 @@ class UvcCamera(private val ctx: Context) {
      * 直接拿 [currentBitmap] 去压缩可能存下半帧新、半帧旧的画面。
      */
     fun snapshotBitmap(): Bitmap? {
+        // 流停了就别拿旧画面冒充新照片
+        if (SystemClock.elapsedRealtime() - lastFrameAt > 2000) return null
         val live = lastBitmap ?: return rawSnapshot()
         return try {
             synchronized(live) { live.copy(Bitmap.Config.ARGB_8888, false) }
@@ -1650,9 +1772,18 @@ class UvcCamera(private val ctx: Context) {
             if (w <= 0 || h <= 0 || lastRawLen < ySize + 2 * cSize) return null
             val vOff = if (lastRawUFirst) ySize + cSize else ySize
             val uOff = if (lastRawUFirst) ySize else ySize + cSize
-            val px = IntArray(ySize)
-            Yuv.yuv420ToArgb(px, lastRaw, uOff, vOff, w, h)
-            Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+            // 分条转换：8MP 整幅 IntArray 要 32 MB，64 行一条只要 0.8 MB
+            val rows = 64
+            val px = IntArray(w * rows)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            var y = 0
+            while (y < h) {
+                val n = minOf(rows, h - y)
+                Yuv.yuv420ToArgb(px, lastRaw, uOff, vOff, w, n, y)
+                bmp.setPixels(px, 0, w, 0, y, w, n)
+                y += n
+            }
+            bmp
         }
     } catch (t: Throwable) {
         Log.e(TAG, "raw snapshot failed", t)
@@ -1694,9 +1825,19 @@ class UvcCamera(private val ctx: Context) {
      *    可能留下的 halt/半配置状态（这正是“commit 成功但 0 帧”的半死成因之一）；
      * 5. 共享连接时**不** close（LCD/HID 还要用）。
      */
-    fun stop() {
+    fun stop() = stopStream(powerOff = true)
+
+    private fun stopStream(powerOff: Boolean) = synchronized(streamLock) {
+        val wasOn = vsClaimed && committedSize != null
         try {
             stopInternal()
+            // 原厂关闭相机必发（nativeClose → XU 0x0d0d=0）。不发的话摄像头继续往没人读的队列里
+            // 塞帧，一段时间后媒体流水线卡死，只能复位重灌固件
+            val c = conn
+            if (powerOff && wasOn && c != null) {
+                LcdControl.vendorXuSwitch(c, false)
+                committedSize = null
+            }
         } catch (t: Throwable) {
             Oplog.logf("UVC", "stop 异常 %s: %s", t.javaClass.simpleName, t.message)
             Log.w(TAG, "stop threw", t)
@@ -1704,6 +1845,7 @@ class UvcCamera(private val ctx: Context) {
             // 无论 release/setInterface 成败，读线程都已要求退出
             running = false
         }
+        Unit
     }
 
     private fun stopInternal() {

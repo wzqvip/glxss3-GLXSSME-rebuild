@@ -52,6 +52,8 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         private const val MIME = "video/avc"
         private const val FRAME_RATE = 25
         private const val DESIRED_BITRATE = 3_000_000
+        /** 720p 及以上：原厂默认档 13 Mbps（`setRecordBitRate(13 * 1024 * 1024)`） */
+        private const val HD_BITRATE = 13 * 1024 * 1024
         private const val I_FRAME_INTERVAL = 1
         /** 帧队列深度：编码跟不上就丢帧，不反压源 */
         private const val QUEUE_DEPTH = 3
@@ -655,10 +657,9 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
                 startError = "编码器不支持 ${width}×$height"
                 return null
             }
-            // 码率按像素数放大：640×480 = 3 Mbps，1280×720 ≈ 9 Mbps
-            val bitrate = (DESIRED_BITRATE.toLong() * width * height / (640 * 480))
-                .coerceAtLeast(DESIRED_BITRATE.toLong()).toInt()
-                .coerceIn(vc.bitrateRange.lower, vc.bitrateRange.upper)
+            val desired = if (width * height >= 1280 * 720) HD_BITRATE
+                else (DESIRED_BITRATE.toLong() * width * height / (640 * 480)).toInt().coerceAtLeast(DESIRED_BITRATE)
+            val bitrate = desired.coerceIn(vc.bitrateRange.lower, vc.bitrateRange.upper)
             val cf = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             val fmt = MediaFormat.createVideoFormat(MIME, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, cf)

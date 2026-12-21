@@ -194,6 +194,15 @@ object ExpHarness {
         return ("fov level=$level -> " + (err ?: "ok")).also { Oplog.log("EXP", it) }
     }
 
+    /** 换到宽 [w] 的档位（含只用于拍照的高分辨率档） */
+    fun uvcSize(w: Int): String {
+        val cam = activeCamera() ?: return "size: no camera"
+        val opt = (cam.options() + cam.stillOptions()).firstOrNull { it.width == w }
+            ?: return "size: no option $w"
+        val ok = cam.restartStream(opt)
+        return "size ${opt.label} -> $ok ${cam.lastError() ?: ""}".also { Oplog.log("EXP", it) }
+    }
+
     /** 优先用页面上打开的摄像头（UI 预览），没有再用实验实例 */
     var uiCamera: UvcCamera? = null
 

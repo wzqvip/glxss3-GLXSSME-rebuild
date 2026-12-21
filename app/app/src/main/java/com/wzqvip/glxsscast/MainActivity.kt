@@ -103,6 +103,13 @@ class MainActivity : ComponentActivity() {
 
         /** 进程内随机令牌：外部 App 拿不到，所以带它的调试 intent 一定来自本进程 */
         val DEBUG_TOKEN: String = java.util.UUID.randomUUID().toString()
+
+        private const val GLASSES_OFF = 0
+        private const val GLASSES_HUD = 1
+        private const val GLASSES_CAMERA = 2
+        private val FOV_LABELS = listOf("1.0×", "1.5×", "2.0×")
+        /** 录像自动分段（同原厂 13 Mbps 档） */
+        private const val REC_SEGMENT_MS = 30 * 60 * 1000L
     }
 
     private lateinit var usb: UsbLink
@@ -123,8 +130,17 @@ class MainActivity : ComponentActivity() {
     private var flip180 by mutableStateOf(false)
     /** UVC 预览独立翻转（默认关，不影响投屏/测试图） */
     private var uvcFlip180 by mutableStateOf(false)
-    /** 摄像头画面投到眼镜（GPU 管线读回 640×400 → LCD） */
-    private var uvcToGlasses by mutableStateOf(false)
+    /** 眼镜上显示什么：关 / 取景 HUD（原厂做法）/ 摄像头画面 */
+    private var uvcGlasses by mutableStateOf(GLASSES_OFF)
+    private var uvcHudOut: com.wzqvip.glxsscast.uvc.CameraHudOut? = null
+    @Volatile private var hudNotice = ""
+    private var hudNoticeJob: Job? = null
+    private var fovJob: Job? = null
+    private var recGuard: Job? = null
+    private var takingPhoto by mutableStateOf(false)
+    private var uvcAe by mutableStateOf(com.wzqvip.glxsscast.uvc.AeMode.CENTER)
+    private var uvcAntibanding by mutableStateOf(com.wzqvip.glxsscast.uvc.Antibanding.HZ50)
+    private var uvcPhotoWidth by mutableStateOf(3264)
     private var uvcLcdOut: com.wzqvip.glxsscast.uvc.CameraLcdOut? = null
     /** FOV 档位（0/1/2 = 1.0×/1.5×/2.0×），只在 1280×720 / 1920×1080 有效 */
     private var uvcFov by mutableStateOf(0)
@@ -533,6 +549,9 @@ class MainActivity : ComponentActivity() {
         flip180 = prefs.flip180
         com.wzqvip.glxsscast.cast.CastService.flip180 = flip180
         uvcFlip180 = prefs.uvcFlip180
+        uvcAe = com.wzqvip.glxsscast.uvc.AeMode.from(prefs.uvcAe)
+        uvcAntibanding = com.wzqvip.glxsscast.uvc.Antibanding.from(prefs.uvcAntibanding)
+        uvcPhotoWidth = prefs.uvcPhotoWidth
         autoBrightness = prefs.autoBrightness
         autoReconnect = prefs.autoReconnect
         debugIntents = prefs.debugIntents
@@ -650,6 +669,13 @@ class MainActivity : ComponentActivity() {
                             .onFailure { status = "投屏授权启动失败: ${it.message}" }
                     }
                 }
+                "fn_click" -> handleHidEvent(HidSensor.Event.Click(0))
+                "fn_long" -> handleHidEvent(HidSensor.Event.LongPress(0))
+                "photo" -> takePhoto()
+                "record_uvc" -> startRecording(RecordSource.UVC)
+                "glasses_off" -> setUvcGlasses(activeUvc, GLASSES_OFF)
+                "glasses_hud" -> setUvcGlasses(activeUvc, GLASSES_HUD)
+                "glasses_cam" -> setUvcGlasses(activeUvc, GLASSES_CAMERA)
                 "record_start" -> startRecording()
                 "record_stop" -> stopRecording()
                 "hid_start" -> startHidSensor()
@@ -1400,35 +1426,130 @@ class MainActivity : ComponentActivity() {
     // ==================================================================
 
     /**
-     * 摄像头画面投到眼镜：开 = 停手机投屏 → 点亮 LCD → GL 读回挂到 [CameraLcdOut]；
-     * 关 = 解绑并把 LCD 切回待机显示模式。
+     * 眼镜显示：[GLASSES_HUD] = 原厂那样只显示参数和计时；[GLASSES_CAMERA] = 摄像头画面
+     * （占 USB 带宽，720p 会掉帧）；[GLASSES_OFF] = 切回待机。前两者都会停掉手机投屏。
      */
-    private fun setUvcToGlasses(cam: UvcCamera?, on: Boolean) {
-        val gl = cam?.gl
-        if (on) {
+    private fun setUvcGlasses(cam: UvcCamera?, mode: Int) {
+        if (mode == uvcGlasses) return
+        cam?.gl?.setLcdSink(null)
+        uvcLcdOut?.stop()
+        uvcLcdOut = null
+        uvcHudOut?.stop()
+        uvcHudOut = null
+        uvcGlasses = GLASSES_OFF
+        if (mode == GLASSES_OFF) {
+            status = "眼镜显示已关"
+            return
+        }
+        if (!usb.isOpen) {
+            status = "眼镜未连接"
+            return
+        }
+        if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
+        if (mode == GLASSES_HUD) {
+            val out = com.wzqvip.glxsscast.uvc.CameraHudOut(usb) { hudState() }
+            if (!out.start()) {
+                status = "取景 HUD 启动失败：${out.lastError}"
+                return
+            }
+            uvcHudOut = out
+            status = "眼镜显示：取景 HUD"
+        } else {
+            val gl = cam?.gl
             if (gl == null) {
                 status = "摄像头 GPU 管线没起来，不能投到眼镜"
                 return
             }
-            if (!usb.isOpen) {
-                status = "眼镜未连接"
-                return
-            }
-            if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
-            val out = uvcLcdOut ?: com.wzqvip.glxsscast.uvc.CameraLcdOut(usb).also { uvcLcdOut = it }
+            val out = com.wzqvip.glxsscast.uvc.CameraLcdOut(usb)
             if (!out.start()) {
                 status = "摄像头投眼镜失败：${out.lastError}"
                 return
             }
+            uvcLcdOut = out
             gl.setLcdSink(out)
-            uvcToGlasses = true
-            status = "摄像头画面已投到眼镜"
-        } else {
-            gl?.setLcdSink(null)
-            uvcLcdOut?.stop()
-            uvcLcdOut = null
-            uvcToGlasses = false
-            status = "已停止摄像头投眼镜"
+            status = "眼镜显示：摄像头画面"
+        }
+        uvcGlasses = mode
+    }
+
+    /** HUD 线程调用 */
+    private fun hudState(): com.wzqvip.glxsscast.uvc.CameraHudOut.State {
+        val (w, h) = activeUvc?.currentSize() ?: (0 to 0)
+        val rec = recorder.isRecording && recorder.source == RecordSource.UVC
+        return com.wzqvip.glxsscast.uvc.CameraHudOut.State(
+            size = when {
+                w == 0 -> "--"
+                w * 9 == h * 16 -> "${h}P"
+                else -> "$w×$h"
+            },
+            fov = if (fovSupported(w, h)) FOV_LABELS[uvcFov] else null,
+            ae = uvcAe.label,
+            recording = rec,
+            elapsedSec = if (rec) recorder.elapsedMs / 1000 else 0,
+            notice = hudNotice
+        )
+    }
+
+    private fun showHudNotice(text: String, ms: Long = 1500) {
+        hudNoticeJob?.cancel()
+        hudNotice = text
+        hudNoticeJob = launchSafe {
+            delay(ms)
+            hudNotice = ""
+        }
+    }
+
+    private fun fovSupported(w: Int, h: Int) = (w == 1280 && h == 720) || (w == 1920 && h == 1080)
+
+    /** 切视场：立即更新显示，连按时只把最后一档发给摄像头（原厂同样防抖） */
+    private fun changeFov(level: Int, prefix: String = "") {
+        val cam = activeUvc
+        val (w, h) = cam?.currentSize() ?: (0 to 0)
+        if (cam == null || !cam.isRunning || !fovSupported(w, h) || cam.isCapturingStill) {
+            status = prefix + "现在不能切视场（需要摄像头开着且是 1280×720 或 1920×1080）"
+            return
+        }
+        uvcFov = level
+        fovJob?.cancel()
+        fovJob = launchSafe {
+            delay(250)
+            val err = withContext(Dispatchers.IO) { cam.setFov(level) }
+            if (err == null) {
+                status = prefix + "视场 ${FOV_LABELS[level]}"
+            } else {
+                uvcFov = cam.fovLevel
+                status = prefix + "切视场失败：$err"
+            }
+        }
+    }
+
+    /**
+     * 软复位：`0xA1/0x18` 让眼镜重启回引导模式，App 的 attach 流程自动重灌固件并重连。
+     * 媒体流水线卡死（控制命令正常、摄像头 0 字节）时等效于拔插。
+     */
+    private fun resetGlasses(cam: UvcCamera) {
+        if (recorder.isRecording) stopRecording()
+        setUvcGlasses(cam, GLASSES_OFF)
+        showUvc = false
+        uvcOptions = emptyList()
+        uvcSelected = null
+        uvcErr = ""
+        launchSafe {
+            val ok = withContext(Dispatchers.IO) {
+                cam.close()
+                usb.connection?.let { LcdControl.systemReset(it) } ?: false
+            }
+            status = if (ok) "正在复位眼镜，约 5 秒后自动重连，再打开摄像头即可" else "复位命令没有被接受，请拔插眼镜"
+        }
+    }
+
+    private fun applyCameraControls() {
+        prefs.uvcAe = uvcAe.id
+        prefs.uvcAntibanding = uvcAntibanding.id
+        val cam = activeUvc ?: return
+        launchSafe {
+            val ok = withContext(Dispatchers.IO) { cam.setControls(uvcAe, uvcAntibanding) }
+            status = "测光 ${uvcAe.label} · 防频闪 ${uvcAntibanding.label}" + if (ok) "" else "（摄像头没有接受）"
         }
     }
 
@@ -1599,6 +1720,8 @@ class MainActivity : ComponentActivity() {
                 requestPermissionThrottled(dev)
                 return
             }
+            if (cam.isCapturingStill) return
+            uvcErr = ""
             status = "枚举 UVC 档位…"
             launchSafe {
                 val res = withContext(Dispatchers.IO) {
@@ -1625,6 +1748,7 @@ class MainActivity : ComponentActivity() {
                     val want = opts.firstOrNull {
                         prefs.hasUvcSelection && it.matches(prefs.uvcFormat, prefs.uvcWidth, prefs.uvcHeight)
                     }
+                    cam.setControls(uvcAe, uvcAntibanding)
                     if (!cam.select(want)) {
                         return@withContext UvcOpenResult(opts, null, "协商失败: ${cam.lastError()}")
                     }
@@ -1633,6 +1757,7 @@ class MainActivity : ComponentActivity() {
                 }
                 uvcOptions = res.options
                 uvcSelected = res.selected
+                uvcFov = 0
                 res.selected?.let { prefs.saveUvc(it.formatName, it.width, it.height) }
                 status = res.status
             }
@@ -1644,6 +1769,15 @@ class MainActivity : ComponentActivity() {
     /** 下拉换档位 → 重启 UVC 流并持久化 */
     private fun selectUvc(cam: UvcCamera, opt: UvcCamera.StreamOption) {
         uvcMenuOpen = false
+        if (cam.isCapturingStill) {
+            status = "正在拍照，稍等再切"
+            return
+        }
+        if (recorder.isRecording && recorder.source == RecordSource.UVC) {
+            status = "录像中不能切分辨率，先停止录像"
+            return
+        }
+        uvcErr = ""
         status = "切换档位: ${opt.label} …"
         launchSafe {
             val res: Pair<UvcCamera.StreamOption?, String> = withContext(Dispatchers.IO) {
@@ -1753,8 +1887,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 HidAction.RECORD_TOGGLE -> {
-                    if (recorder.isRecording) stopRecording() else startRecording()
+                    // 摄像头开着就录摄像头，否则按「录像」里选的来源
+                    if (recorder.isRecording) stopRecording()
+                    else if (activeUvc?.isRunning == true) startRecording(RecordSource.UVC)
+                    else startRecording()
                 }
+                HidAction.FOV_CYCLE -> changeFov((uvcFov + 1) % FOV_LABELS.size, "Fn：")
             }
         } catch (t: Throwable) {
             reportInternalError("handleHidEvent", t)
@@ -2003,6 +2141,10 @@ class MainActivity : ComponentActivity() {
 
     private fun startRecording(src: RecordSource = recSource) {
         if (recorder.isRecording) return
+        if (takingPhoto && src == RecordSource.UVC) {
+            status = "正在拍照，稍等再录"
+            return
+        }
         recSource = src
         val (w, h) = recordSize(src)
         if (src == RecordSource.CAST && !com.wzqvip.glxsscast.cast.CastService.running) {
@@ -2033,8 +2175,44 @@ class MainActivity : ComponentActivity() {
         }
         recPath = recorder.outputFile?.absolutePath ?: ""
         recInfo = "● REC 0.0s"
+        startRecordGuard(src)
         status = "开始录像：${src.label} ${w}×$h" +
             if (recorder.audioNote.isNotEmpty()) " · ${recorder.audioNote}" else ""
+    }
+
+    /**
+     * 录像看护（同原厂）：每 30 分钟自动分段（MP4 索引在结尾才写，分段后意外断电最多丢一段）；
+     * 剩余空间 < 500 MB 或电量 ≤ 5% 且没在充电时自动停止并保存。
+     */
+    private fun startRecordGuard(src: RecordSource) {
+        recGuard?.cancel()
+        recGuard = launchSafe {
+            while (recorder.isRecording) {
+                delay(2000)
+                if (!recorder.isRecording) break
+                val free = getExternalFilesDir(null)?.usableSpace ?: Long.MAX_VALUE
+                val bm = getSystemService(BATTERY_SERVICE) as android.os.BatteryManager
+                val level = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                val why = when {
+                    free < 500L * 1024 * 1024 -> "存储空间不足 500 MB"
+                    level in 1..5 && !bm.isCharging -> "电量过低（$level%）"
+                    else -> null
+                }
+                if (why != null) {
+                    Oplog.logf("REC", "自动停止：%s", why)
+                    stopRecording()
+                    status = "录像已自动停止并保存：$why"
+                    showHudNotice(why, 5000)
+                    break
+                }
+                if (recorder.elapsedMs >= REC_SEGMENT_MS) {
+                    Oplog.log("REC", "自动分段")
+                    stopRecording()
+                    startRecording(src)
+                    break
+                }
+            }
+        }
     }
 
     /**
@@ -2042,6 +2220,8 @@ class MainActivity : ComponentActivity() {
      * 不往相册里塞测试文件）。
      */
     private fun stopRecording(publish: Boolean = true) {
+        recGuard?.cancel()
+        recGuard = null
         if (com.wzqvip.glxsscast.cast.CastService.frameTap === recorder) {
             com.wzqvip.glxsscast.cast.CastService.frameTap = null
         }
@@ -2087,20 +2267,40 @@ class MainActivity : ComponentActivity() {
             status = prefix + "拍照失败：摄像头没开（先「打开摄像头」）"
             return
         }
+        if (takingPhoto) return
+        // 录像中不切档位（会断画面），直接存当前帧；其余时候按设置切到 800 万 / 1300 万像素
+        val still = if (recorder.isRecording && recorder.source == RecordSource.UVC) null
+            else cam.stillOptions().firstOrNull { it.width == uvcPhotoWidth }
+        takingPhoto = true
+        if (still != null) {
+            status = prefix + "正在拍 ${still.width}×${still.height}，请保持不动…"
+            showHudNotice("请保持不动", 8000)
+        }
         launchSafe {
-            val saved = withContext(Dispatchers.IO) {
-                val bmp = cam.snapshotBitmap() ?: return@withContext null
-                try {
-                    GallerySaver.savePhoto(this@MainActivity, bmp, uvcFlip180)
-                } finally {
-                    bmp.recycle()
+            try {
+                var hiresFailed = false
+                val saved = withContext(Dispatchers.IO) {
+                    val hi = still?.let { cam.captureStill(it) }
+                    hiresFailed = still != null && hi == null
+                    val bmp = hi ?: cam.snapshotBitmap() ?: return@withContext null
+                    try {
+                        GallerySaver.savePhoto(this@MainActivity, bmp, uvcFlip180)?.let { it to "${bmp.width}×${bmp.height}" }
+                    } finally {
+                        bmp.recycle()
+                    }
                 }
-            }
-            if (saved != null) {
-                lastMedia = "照片 → ${saved.label}（${saved.bytes / 1024} KB）"
-                status = prefix + "已拍照：${saved.label}"
-            } else {
-                status = prefix + "拍照失败（还没有画面 / 写相册失败，见 oplog）"
+                if (saved != null) {
+                    val (m, size) = saved
+                    lastMedia = "照片 $size → ${m.label}（${m.bytes / 1024} KB）"
+                    status = prefix + (if (hiresFailed) "高清拍照失败，已存预览帧：" else "已拍照：") + m.label
+                    showHudNotice("已拍照")
+                } else {
+                    status = prefix + "拍照失败（摄像头没有新画面，或写相册失败）"
+                    showHudNotice("拍照失败")
+                }
+                uvcFov = cam.fovLevel
+            } finally {
+                takingPhoto = false
             }
         }
     }
@@ -2655,6 +2855,11 @@ class MainActivity : ComponentActivity() {
                         DisposableEffect(cam) {
                             activeUvc = cam
                             com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = cam
+                            cam.onDisplayModeReset = {
+                                if (uvcGlasses != GLASSES_OFF) usb.connection?.let {
+                                    Oplog.logf("UVC", "眼镜有输出，切回显示模式 2 -> %b", LcdControl.setDisplayMode(it, 2))
+                                }
+                            }
                             onDispose {
                                 if (com.wzqvip.glxsscast.diag.ExpHarness.uiCamera === cam) {
                                     com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = null
@@ -2663,7 +2868,7 @@ class MainActivity : ComponentActivity() {
                                 if (recorder.isRecording && recorder.source == RecordSource.UVC) {
                                     runCatching { stopRecording() }
                                 }
-                                if (uvcToGlasses) runCatching { setUvcToGlasses(cam, false) }
+                                if (uvcGlasses != GLASSES_OFF) runCatching { setUvcGlasses(cam, GLASSES_OFF) }
                                 if (activeUvc === cam) activeUvc = null
                             }
                         }
@@ -2711,8 +2916,9 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 Button(
                                     onClick = { takePhoto() },
+                                    enabled = !takingPhoto,
                                     modifier = Modifier.weight(1f)
-                                ) { Text("拍照") }
+                                ) { Text(if (takingPhoto) "拍照中…" else "拍照") }
                                 Button(
                                     onClick = {
                                         if (recUvc) {
@@ -2764,57 +2970,27 @@ class MainActivity : ComponentActivity() {
                             }
                             Text(
                                 "照片存到相册 Pictures/GLXSS3，录像存到 Movies/GLXSS3（带眼镜麦克风声音）；" +
-                                    "Fn 键也可以绑定「拍照」「录像」。",
+                                    "录像中拍照存的是当前画面尺寸。Fn 键可以绑定「拍照」「录像」「切视场」。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                            ) {
+                            com.wzqvip.glxsscast.uvc.ChoiceRow(
+                                "眼镜显示", listOf("关", "取景 HUD", "摄像头画面"), uvcGlasses
+                            ) { setUvcGlasses(cam, it) }
+                            if (uvcGlasses == GLASSES_CAMERA) {
                                 Text(
-                                    "摄像头画面投到眼镜（会停止手机投屏）",
-                                    modifier = Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                Switch(
-                                    checked = uvcToGlasses,
-                                    onCheckedChange = { setUvcToGlasses(cam, it) }
+                                    "投摄像头画面会占 USB 带宽，720p 录像约 23 fps；要满帧录像请用取景 HUD。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             // FOV 三档（原厂 setFov：1280×720 / 1920×1080 下按"请求帧率"切视场）
                             val (fw, fh) = cam.currentSize()
-                            val fovOk = (fw == 1280 && fh == 720) || (fw == 1920 && fh == 1080)
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                            ) {
-                                Text("视场", style = MaterialTheme.typography.bodySmall)
-                                listOf("1.0×", "1.5×", "2.0×").forEachIndexed { i, label ->
-                                    val sel = uvcFov == i
-                                    OutlinedButton(
-                                        onClick = {
-                                            val err = cam.setFov(i)
-                                            if (err == null) {
-                                                uvcFov = i
-                                                status = "视场 $label"
-                                            } else {
-                                                status = "切视场失败：$err"
-                                            }
-                                        },
-                                        enabled = fovOk && cam.isRunning,
-                                        colors = if (sel && fovOk) {
-                                            androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
-                                                containerColor = MaterialTheme.colorScheme.secondaryContainer
-                                            )
-                                        } else {
-                                            androidx.compose.material3.ButtonDefaults.outlinedButtonColors()
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text(label) }
-                                }
-                            }
+                            val fovOk = fovSupported(fw, fh)
+                            com.wzqvip.glxsscast.uvc.ChoiceRow(
+                                "视场", FOV_LABELS, if (fovOk) uvcFov else -1,
+                                enabled = fovOk && cam.isRunning && !takingPhoto
+                            ) { changeFov(it) }
                             if (!fovOk) {
                                 Text(
                                     "视场切换只在 1280×720 / 1920×1080 档位可用（原厂同样限制）",
@@ -2822,10 +2998,34 @@ class MainActivity : ComponentActivity() {
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            val photoOpts = listOf(3264 to "800 万", 4128 to "1300 万", 0 to "预览尺寸")
+                            com.wzqvip.glxsscast.uvc.ChoiceRow(
+                                "照片", photoOpts.map { it.second },
+                                photoOpts.indexOfFirst { it.first == uvcPhotoWidth }
+                            ) {
+                                uvcPhotoWidth = photoOpts[it].first
+                                prefs.uvcPhotoWidth = uvcPhotoWidth
+                            }
+                            val aes = com.wzqvip.glxsscast.uvc.AeMode.entries
+                            com.wzqvip.glxsscast.uvc.ChoiceRow("测光", aes.map { it.label }, uvcAe.ordinal) {
+                                uvcAe = aes[it]
+                                applyCameraControls()
+                            }
+                            val abs = com.wzqvip.glxsscast.uvc.Antibanding.entries
+                            com.wzqvip.glxsscast.uvc.ChoiceRow("防频闪", abs.map { it.label }, uvcAntibanding.ordinal) {
+                                uvcAntibanding = abs[it]
+                                applyCameraControls()
+                            }
                             OutlinedButton(
                                 onClick = { startUvc(cam) },
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("重新启动摄像头") }
+
+                            OutlinedButton(
+                                onClick = { resetGlasses(cam) },
+                                enabled = usb.isOpen && !takingPhoto,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("复位眼镜（摄像头卡死时用，约 5 秒，不用拔线）") }
 
                             // ---- 分辨率/格式下拉（来自设备描述符） ----
                             val selLabel = uvcSelected?.label
@@ -3340,7 +3540,7 @@ class MainActivity : ComponentActivity() {
 
                     Text(
                         "固件卡死（UVC 无帧 / 投屏和色条都没画面，但 USB 还能查状态）时：\n" +
-                            "① 拔掉眼镜 USB 再插上 → 设备会以 03E7:2150 出现；\n" +
+                            "① 先点摄像头卡片里的「复位眼镜」；没反应再拔插眼镜 USB → 设备会以 03E7:2150 出现；\n" +
                             "② App 会自动灌内置固件（约 2 秒），等它重新枚举成 2E09:0030；\n" +
                             "③ 再点「连接眼镜」，然后开摄像头 / 发色条。\n" +
                             "固件随 APK 分发、首次启动解包到应用私有目录，不需要 adb push。\n" +

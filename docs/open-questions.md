@@ -22,11 +22,11 @@
 
 | # | 问题 | 置信 | 怎么验 |
 |---|---|---|---|
-| U1 | 1920×1080 / 1280×720 的实际帧率与 URB 尺寸 | 【未】 | 改 `TARGET_W/H`，看 `dwMaxVideoFrameSize` 与 fps；注意带宽 |
+| U1 | 1280×720 = 30 fps；1920×1080@30 卡死固件，@23 约 7 fps | 【验】 | 见 [vendor-camera-pipeline.md §5](vendor-camera-pipeline.md) |
 | U2 | MJPEG（`bFormatIndex=2`）是否可用 | 【未】 | probe `bFormatIndex=2`，看 `SET_CUR` 是否 ACK、出流是否 JPEG |
-| U3 | 原厂 XU `0x21/0x01 wValue=0x0d0d wIndex=0x0400 data=01` 的作用 | 【未】 | 发/不发对照，看帧率、曝光、启动时间 |
-| U4 | 自动对焦/曝光控制（UVC PU / `nativeGetmAutoFocus`） | 【未】 | 发标准 UVC PU 请求，或逆向 `libuvc.so` |
-| U5 | 8 MP 静像 / 720p 录像的数据通道 | 【未】 | 抓原厂拍照/录像时的 USB 流量，看是否走 vendor 接口 |
+| U3 | XU `0x0d0d` = 摄像头开（1）/关（0） | 【验】 | 同上 |
+| U4 | 测光 / 防频闪 XU 已实现，设备接受；画面效果没对比。自动对焦未做 | 【推】 | 明暗场景切测光模式对比 |
+| U5 | 8 MP 静像 / 720p 录像都走 UVC bulk，拍照时临时切到 3264×2448 | 【验】 | 同上 |
 | U6 | 长帧（>1 URB）时 FID 是否需要参与组帧 | 【推】 | 用 1080p 档位观察 FID 与 EOF 的配合 |
 
 ## 3. HID

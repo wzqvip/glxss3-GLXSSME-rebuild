@@ -5,7 +5,8 @@ enum class HidAction(val id: String, val label: String) {
     NONE("none", "无"),
     SNAPSHOT("snapshot", "拍照(UVC)"),
     CAST_TOGGLE("cast", "投屏开关"),
-    RECORD_TOGGLE("record", "录像开关");
+    RECORD_TOGGLE("record", "录像开关"),
+    FOV_CYCLE("fov", "切视场");
 
     fun next(): HidAction {
         val all = entries

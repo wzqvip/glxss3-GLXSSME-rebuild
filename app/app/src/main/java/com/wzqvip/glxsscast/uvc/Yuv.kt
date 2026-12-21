@@ -22,6 +22,7 @@ object Yuv {
      *
      * @param uOff U(Cb) 平面起始偏移。YV12 → `w*h + w*h/4`；I420 → `w*h`
      * @param vOff V(Cr) 平面起始偏移。YV12 → `w*h`；       I420 → `w*h + w*h/4`
+     * @param h 要转的行数；[startRow] 是起始行（分条转换大图用，必须是偶数）
      */
     fun yuv420ToArgb(
         out: IntArray,
@@ -29,11 +30,12 @@ object Yuv {
         uOff: Int,
         vOff: Int,
         w: Int,
-        h: Int
+        h: Int,
+        startRow: Int = 0
     ) {
         val cw = w / 2
         var o = 0
-        for (j in 0 until h) {
+        for (j in startRow until startRow + h) {
             val yBase = j * w
             val cBase = (j / 2) * cw
             for (i in 0 until w) {

@@ -96,6 +96,12 @@ class DebugReceiver : BroadcastReceiver() {
                     val level = intent.getIntExtra("level", 0)
                     bg("ExpUvcFov") { Log.i(TAG, ExpHarness.uvcFov(level)) }
                 }
+                // 换尺寸对照实验：--ei w 1920 [--el wait 1000]（wait=0 不断电）
+                "uvc_size" -> {
+                    val w = intent.getIntExtra("w", 1280)
+                    com.wzqvip.glxsscast.uvc.UvcCamera.powerCycleMs = intent.getLongExtra("wait", 1000L)
+                    bg("ExpUvcSize") { Log.i(TAG, ExpHarness.uvcSize(w)) }
+                }
                 "uvc_cycle" -> {
                     val n = intent.getIntExtra("n", 50)
                     val hold = intent.getIntExtra("hold", 400).toLong()
@@ -108,6 +114,7 @@ class DebugReceiver : BroadcastReceiver() {
                 )
                 "ctrl_poll_stop" -> ExpHarness.stopCtrlPoll()
                 // 需要 Activity 的命令（投屏授权 / 录像 / HID UI / 状态）
+                "fn_click", "fn_long", "photo", "record_uvc", "glasses_off", "glasses_hud", "glasses_cam",
                 "cast", "record_start", "record_stop", "hid_start", "hid_stop", "status",
                 "fsr_estimate", "level_calib", "sensor_attr" -> {
                     val i = Intent(app, MainActivity::class.java).apply {

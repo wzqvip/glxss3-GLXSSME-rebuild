@@ -49,7 +49,7 @@ claim if0 (VC) + if1 (VS)
 | UVC 版本 | `bcdUVC = 0x0110`（1.10）→ probe 结构 34 B（UVC 1.0 是 26 B） |
 | 格式 | `bFormatIndex=1` → **YV12 未压缩**（`idx2` 是 MJPEG） |
 | 帧档位 | 1920×1080、1280×720、640×480；实测选中 `bFrameIndex=4` → 640×480@30 |
-| 不列出的档位 | 描述符里还有 YV12 4128×3104 / 3264×2448（报 0 fps）和 1280×960（0.1 fps）：前两个是传感器静态拍照尺寸，未压缩一帧 12–19 MB，USB 2.0 跑不成视频流。App 只列默认帧率 ≥ 1 fps 的档位（`UvcCamera.MIN_OPTION_FPS`），被过滤的会在 oplog 记一条 `skip option` |
+| 不列出的档位 | 1920×1080、1280×960：USB 2.0 带不动，30 fps 会卡死固件。4128×3104 / 3264×2448（10 fps）只用于拍照。以前显示 0 fps 是因为这几个描述符少 4 字节，见 [vendor-camera-pipeline.md §5](vendor-camera-pipeline.md) |
 | MJPEG 档 | 也不列出：收流按定长切帧，MJPEG 帧长可变切不出来（实测选 4128×3104 MJPEG → 0 帧）；oplog 记 `skip format MJPEG` |
 | 实际帧率 | **29.7–30.4 fps**（2026-11-22 Pixel 10 Pro Fold 实测；描述符上限 30） |
 | 一帧 | `460800 = 640×480×1.5`，**无 stride padding** |
@@ -378,7 +378,7 @@ ioOut("SET_CUR(commit)", VS_COMMIT, if (n >= 26) back else buildProbe(fr.index),
 | 档位（LG G850N） | 同步 16 KiB | 异步 12 × 64 KiB |
 |---|---|---|
 | 1280×720 | 13–15 fps，读线程 ~45% CPU | **24.9 fps**（setFov 重新 commit 后 29.3），读线程 ~31% |
-| 640×480 | ~20 fps | ~20 fps（这档固件本身就是 20 fps） |
+| 640×480 | ~20 fps | ~20 fps（当时的数据；修好换档后实测 30 fps） |
 
 **720p 描述符的帧率列表**（`selected … intervals=` 日志）：
 `60, 58, 56, 55, 30, 28, 26, 25, 24, 23, 22, 21, 20`。这些不是真帧率，是固件的模式编号；
@@ -509,17 +509,17 @@ len=460822 n=-1     dt=1ms                                  ← 超过单 URB �
 11. **固件半死时 UVC 一定 0 帧**，而控制面/状态查询都正常。别改代码，先按
     [ch-firmware.md §7](ch-firmware.md#7-半死现象与恢复-sop) 重灌。
 12. **1080p 档位**：净荷 3,110,400 B；20 fps 就是 62 MB/s，已经超过 USB 2.0 HS 的实际上限，
-    还要和投屏抢带宽。当前代码支持改 `TARGET_W/H`，但没有实测，标【未】。
+    还要和投屏抢带宽。实测 @30 几秒内卡死固件，@23 只有约 7 fps，App 不列出。
 13. **MJPEG 档不是"同样长度的帧"**：JPEG 压缩后帧长可变，本文的"12+frameSize 定长切帧"
-    不适用（`bFrameIndex` 也只暴露 3264×2448 / 4128×3104 两档，均未实测）。
-14. **厂商宣称的 800 万像素拍照 / 720p 录像不是这条 UVC 流**（见 [apk-versions.md §6](apk-versions.md#6-代码功能差异184--237)），
-    很可能走另一条 vendor 通道，未逆向。
+    不适用。YV12 的这两档可以用来拍照，MJPEG 版本没有做。
+14. **厂商的 800 万像素拍照 / 720p 录像就是这条 UVC 流**：拍照时临时切到 3264×2448@10 取一帧，
+    见 [vendor-camera-pipeline.md §5.4](vendor-camera-pipeline.md)。（更正：以前猜是另一条 vendor 通道。）
 
 ---
 
 ## 9. 待验证
 
-- [ ] 1920×1080 / 1280×720 档位的实际帧率（当前只跑 640×480；1280×720 可试）。
+- [x] 1280×720 实测 30 fps；1920×1080@30 会卡死固件，@23 只有约 7 fps。
 - [ ] MJPEG（`bFormatIndex=2`）是否真的可用，以及它的 `dwMaxVideoFrameSize`；
       JPEG 变长帧需要另一种边界判定（按 JPEG SOI/EOI 扫描）。
 - [ ] `bmFramingInfo` / FID 在长帧时是否需要参与组帧（本设备每帧 1 个 header，暂不需要）。

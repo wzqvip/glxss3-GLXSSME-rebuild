@@ -96,10 +96,10 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 ```
 
 - 读线程不再逐像素转 RGB；拍照时才从最近一帧原始 YUV 现转一张（`UvcCamera.rawSnapshot()`）。
-- 页面开关「摄像头画面投到眼镜」：会先停手机投屏（两者共用 LCD，投屏优先），关掉后 LCD 切回待机显示模式。
+- 「眼镜显示」三选一：关 / 取景 HUD（和原厂一样，只有信息）/ 摄像头画面。后两者会先停手机投屏（两者共用 LCD，投屏优先），关掉后 LCD 切回待机显示模式。
   眼镜输出等比缩放留黑边（640×480 → 533×400），跟随投屏的 180° 翻转。
-- 「视场 1.0× / 1.5× / 2.0×」三个按钮：调用 `UvcCamera.setFov()`，只在 1280×720 / 1920×1080 档位可用；
-  切分辨率后回到 1.0×。真机实测 1.5× / 2.0× 逐级放大中心区域，不停流。
+- 「视场 1.0× / 1.5× / 2.0×」三个按钮：调用 `UvcCamera.setFov()`，只在 1280×720 可用；
+  切分辨率后回到 1.0×（拍高清照片后会恢复）。Fn 键可绑定「切视场」。真机实测 1.5× / 2.0× 逐级放大中心区域，不停流。
 - 预览用 SurfaceView（帧直接交给系统合成）；之前用 TextureView 时每个摄像头帧都会让整页 Compose 重绘一次
   （`gfxinfo` 5 s 133 帧，主线程 + RenderThread 多吃 ~30% CPU），换掉后 5 s 只有 2 帧。
   注意 `CameraGl` 要在 `remember` 里同步创建：`UvcPreview` 按 `camera.gl` 是否为空选控件，放到
@@ -107,6 +107,9 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 - GL 起不来（`CameraGl` 初始化失败）时自动退回旧的 CPU 转换路径，预览画在 TextureView 上。
 - 眼镜输出在摄像头 ≥ 720p 时限 15 fps（否则 USB 带宽不够，摄像头被拖到 18.5 fps）；GL 先问
   `wantsFrame()`，不要的帧连 `glReadPixels` 都省掉。
+- 照片默认 800 万（可选 1300 万 / 预览尺寸），预览会停约 5–6 s；录像中只存预览尺寸。
+- 另有测光、防频闪和「复位眼镜」（摄像头卡死时用，约 5 s，不用拔线）。
+- 换档规则、卡死条件、和原厂的对照见 [vendor-camera-pipeline.md §5–6](vendor-camera-pipeline.md)。
 - 实测数据见 [vendor-camera-pipeline.md §3](vendor-camera-pipeline.md)。
 - 自检（不需要摄像头）：`--es cmd uvc_gl_selftest --ei sec 4`，合成 YV12 彩条走完三路输出。
   实测（LG G850N，Adreno 640）：8 条色块读回误差 ≤ 1；Surface 录像 30.4 fps、0 丢帧；三路输出合计每帧约 8 ms。

@@ -32,6 +32,9 @@ class Prefs private constructor(ctx: Context) {
         private const val KEY_UVC_FORMAT = "uvc_format"
         private const val KEY_UVC_W = "uvc_w"
         private const val KEY_UVC_H = "uvc_h"
+        private const val KEY_UVC_AE = "uvc_ae"
+        private const val KEY_UVC_AB = "uvc_antibanding"
+        private const val KEY_UVC_PHOTO_W = "uvc_photo_w"
         private const val KEY_AUTO_BRIGHT = "auto_brightness"
         private const val KEY_HID = "hid_enabled"
         private const val KEY_HID_MODE = "hid_mode"
@@ -110,6 +113,21 @@ class Prefs private constructor(ctx: Context) {
             .putInt(KEY_UVC_H, h)
             .apply()
     }
+
+    /** 测光（AeMode.id，默认中央重点，同原厂） */
+    var uvcAe: Int
+        get() = sp.getInt(KEY_UVC_AE, 1)
+        set(v) { sp.edit().putInt(KEY_UVC_AE, v).apply() }
+
+    /** 防频闪（Antibanding.id，默认 50 Hz，同原厂） */
+    var uvcAntibanding: Int
+        get() = sp.getInt(KEY_UVC_AB, 1)
+        set(v) { sp.edit().putInt(KEY_UVC_AB, v).apply() }
+
+    /** 照片宽度：3264 = 800 万像素（默认，同原厂），4128 = 1300 万，0 = 直接存预览帧 */
+    var uvcPhotoWidth: Int
+        get() = sp.getInt(KEY_UVC_PHOTO_W, 3264)
+        set(v) { sp.edit().putInt(KEY_UVC_PHOTO_W, v).apply() }
 
     // ---- 开关 ----
     var autoBrightness: Boolean
