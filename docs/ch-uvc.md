@@ -237,18 +237,22 @@ XCB#2 ep=0x81 actual=460812  head=0c 0e b5 02 00 00 b5 02 00 00 b5 02 a2 a3 a3 a
 | U (Cb) | 384,000 | `320×240 = 76,800` | 2×2 共享 |
 | 合计 | — | **460,800** | 无 padding、无 stride |
 
-转换公式（BT.601 limited range，整数运算，见
-[`Yuv.yuv420ToArgb()`](../app/app/src/main/java/com/wzqvip/glxsscast/uvc/Yuv.kt#L23-L47)）：
+转换公式（BT.601 **full range**，整数运算，见
+[`Yuv.kt`](../app/app/src/main/java/com/wzqvip/glxsscast/uvc/Yuv.kt)）：
 
 ```kotlin
-val y = (buf[yBase + i].toInt() and 0xff) - 16
+val y = buf[yBase + i].toInt() and 0xff
 val u = (buf[uOff + cBase + (i / 2)].toInt() and 0xff) - 128
 val v = (buf[vOff + cBase + (i / 2)].toInt() and 0xff) - 128
-val c = if (y < 0) 0 else y
-val r = (298 * c + 409 * v + 128) shr 8
-val g = (298 * c - 100 * u - 208 * v + 128) shr 8
-val b = (298 * c + 516 * u + 128) shr 8
+val r = y + ((359 * v + 128) shr 8)                  // 1.402
+val g = y - ((88 * u + 183 * v + 128) shr 8)         // 0.344 / 0.714
+val b = y + ((454 * u + 128) shr 8)                  // 1.772
 ```
+
+> **为什么是 full range**（2026-12-21 真机原始帧实测）：Y 平面取值 2–255，明显超出
+> limited range 的 16–235。以前按 limited range（`298*(y-16)`…）解，亮度和色度都被多拉伸
+> 约 16%，画面偏艳、暗部发死、高光过曝。平面顺序仍是 YV12（按 I420 解，VS Code 的蓝色
+> 标题栏会变成橙色）。
 
 `uOff` / `vOff` 由格式决定：
 

@@ -1,7 +1,10 @@
 package com.wzqvip.glxsscast.uvc
 
 /**
- * 把 UVC 的未压缩 YUV 帧转成 ARGB_8888 的 `IntArray`（BT.601 limited range，整数运算）。
+ * 把 UVC 的未压缩 YUV 帧转成 ARGB_8888 的 `IntArray`（BT.601 **full range**，整数运算）。
+ *
+ * 眼镜摄像头出的是全范围 YUV（JPEG 式，Y 实测 2–255，不是 16–235）。按 limited range
+ * 解会把亮度和色度都多拉伸约 16%：画面偏艳、暗部发死、高光过曝（2026-12-21 真机对比）。
  *
  * 只做"能跑起来"所需的最小转换：每帧 640x480 = 307200 像素，纯 Kotlin 约 8~15 ms
  * （ART JIT 后），15 fps 下 CPU 占用可以接受。要更快可以把这三段换成 RenderEffect /
@@ -34,14 +37,10 @@ object Yuv {
             val yBase = j * w
             val cBase = (j / 2) * cw
             for (i in 0 until w) {
-                val y = (buf[yBase + i].toInt() and 0xff) - 16
+                val y = buf[yBase + i].toInt() and 0xff
                 val u = (buf[uOff + cBase + (i / 2)].toInt() and 0xff) - 128
                 val v = (buf[vOff + cBase + (i / 2)].toInt() and 0xff) - 128
-                val c = if (y < 0) 0 else y
-                val r = (298 * c + 409 * v + 128) shr 8
-                val g = (298 * c - 100 * u - 208 * v + 128) shr 8
-                val b = (298 * c + 516 * u + 128) shr 8
-                out[o++] = argb(r, g, b)
+                out[o++] = yuv(y, u, v)
             }
         }
     }
@@ -63,16 +62,12 @@ object Yuv {
             val yBase = j * w
             val cBase = uvOff + (j / 2) * w
             for (i in 0 until w) {
-                val y = (buf[yBase + i].toInt() and 0xff) - 16
+                val y = buf[yBase + i].toInt() and 0xff
                 val c0 = buf[cBase + (i / 2) * 2].toInt() and 0xff
                 val c1 = buf[cBase + (i / 2) * 2 + 1].toInt() and 0xff
                 val u = (if (swapUv) c1 else c0) - 128
                 val v = (if (swapUv) c0 else c1) - 128
-                val c = if (y < 0) 0 else y
-                val r = (298 * c + 409 * v + 128) shr 8
-                val g = (298 * c - 100 * u - 208 * v + 128) shr 8
-                val b = (298 * c + 516 * u + 128) shr 8
-                out[o++] = argb(r, g, b)
+                out[o++] = yuv(y, u, v)
             }
         }
     }
@@ -112,11 +107,14 @@ object Yuv {
         }
     }
 
-    private fun yuv(y0: Int, u: Int, v: Int): Int {
-        val c = if (y0 - 16 < 0) 0 else y0 - 16
-        val r = (298 * c + 409 * v + 128) shr 8
-        val g = (298 * c - 100 * u - 208 * v + 128) shr 8
-        val b = (298 * c + 516 * u + 128) shr 8
+    /**
+     * BT.601 full range（×256 定点）：
+     * R = Y + 1.402 V，G = Y − 0.344 U − 0.714 V，B = Y + 1.772 U
+     */
+    private fun yuv(y: Int, u: Int, v: Int): Int {
+        val r = y + ((359 * v + 128) shr 8)
+        val g = y - ((88 * u + 183 * v + 128) shr 8)
+        val b = y + ((454 * u + 128) shr 8)
         return argb(r, g, b)
     }
 }
