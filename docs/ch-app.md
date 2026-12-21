@@ -83,6 +83,27 @@ com.wzqvip.glxsscast
 - 档位列表不含 MJPEG（变长帧，当前定长组帧切不出来）和 < 1 fps 的静态拍照尺寸，见 [ch-uvc.md](ch-uvc.md)。
 - 实测（LG G850N）：录像 640×480 ≈ 26 fps、约 3 Mbps，音轨 `USB-Audio - LLVISION G25 Firmware · 48000 Hz`。
 
+### 2.1.2 GPU 管线、摄像头投眼镜、视场三档（2026-12-21）
+
+照原厂 libUVCCamera 的思路（[vendor-camera-pipeline.md](vendor-camera-pipeline.md)）把摄像头改成 GPU 处理：
+
+```
+UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer；GL 忙就丢帧，不等）
+                                 │  uvc-gl 线程：Y/U/V 三张 LUMINANCE 纹理，着色器 BT.601 full range
+                                 ├─► 手机预览：TextureView 的 Surface
+                                 ├─► 录像：MediaCodec.createInputSurface()（硬件编码器优先，eglPresentationTime 打 PTS）
+                                 └─► 眼镜：640×400 pbuffer → glReadPixels → CameraLcdOut → LCD bulk（≤25 fps）
+```
+
+- 读线程不再逐像素转 RGB；拍照时才从最近一帧原始 YUV 现转一张（`UvcCamera.rawSnapshot()`）。
+- 页面开关「摄像头画面投到眼镜」：会先停手机投屏（两者共用 LCD，投屏优先），关掉后 LCD 切回待机显示模式。
+  眼镜输出等比缩放留黑边（640×480 → 533×400），跟随投屏的 180° 翻转。
+- 「视场 1.0× / 1.5× / 2.0×」三个按钮：调用 `UvcCamera.setFov()`，只在 1280×720 / 1920×1080 档位可用；
+  切分辨率后回到 1.0×。**还没在真机上验证画面是否真的变化**。
+- GL 起不来（`CameraGl` 初始化失败）时自动退回旧的 CPU 转换路径，预览画在同一个 TextureView 上。
+- 自检（不需要摄像头）：`--es cmd uvc_gl_selftest --ei sec 4`，合成 YV12 彩条走完三路输出。
+  实测（LG G850N，Adreno 640）：8 条色块读回误差 ≤ 1；Surface 录像 30.4 fps、0 丢帧；三路输出合计每帧约 8 ms。
+
 ### 2.2 Android Auto 投屏（AA 画面 → 眼镜）
 
 把 **OpenHeadUnit 里跑着的 Android Auto 画面**投到眼镜上，并且能把我们的 HUD 叠在 AA 之上。
@@ -216,11 +237,11 @@ MainActivity: MediaProjectionManager.createScreenCaptureIntent()
 ### 3.2 摄像头（Activity 内）
 
 ```
-UvcPreview(camera)
-   ├─ camera.open(dev, reuse = null)      // claim VC + VS + HID, probe/commit
+rememberUvcCamera()                        // 同时创建 CameraGl，挂到 camera.gl
+UvcPreview(camera)                         // TextureView → camera.gl.setPreview(surface)
+   ├─ camera.open(dev, reuse = usb.connection)  // claim VC + VS, probe/commit
    ├─ camera.start()                       // UvcReader 线程
-   └─ Listener.onFrame(bitmap, bytes, fps)
-        └─ ImageView.setImageBitmap()      // 不走 Compose 重组
+   └─ deliver(): YV12 → camera.gl.submit() // GPU 转色 + 分发；无 GL 时退回 Bitmap 路径
 ```
 
 ### 3.3 控制 / 固件 / 音频

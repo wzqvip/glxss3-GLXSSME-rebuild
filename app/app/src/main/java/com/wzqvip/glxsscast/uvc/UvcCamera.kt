@@ -244,6 +244,20 @@ class UvcCamera(private val ctx: Context) {
     /** 录像旁路（与 [listener] 并存，预览不受影响）；null = 不录像 */
     @Volatile var frameTap: UvcFrameTap? = null
 
+    /**
+     * GPU 管线（见 [CameraGl]）。设置后 YV12/I420 帧直接交给 GPU，
+     * 读线程不再做 CPU 转换（除非还有 [frameTap] 要 Bitmap）；拍照从 [lastRaw] 按需转换。
+     */
+    @Volatile var gl: CameraGl? = null
+
+    /** GPU 模式下最近一帧原始 YUV（拍照用），在 [rawLock] 下读写 */
+    private val rawLock = Any()
+    private var lastRaw = ByteArray(0)
+    private var lastRawLen = 0
+    private var lastRawW = 0
+    private var lastRawH = 0
+    private var lastRawUFirst = false
+
     // ---- 帧缓冲/统计 ----
     private var frameBuf = ByteArray(0)
     private var frameLen = 0
@@ -1455,6 +1469,26 @@ class UvcCamera(private val ctx: Context) {
         val f = format ?: return
         val w = frameWidth
         val h = frameHeight
+        val g = gl
+        val planar = f.mapping == PixelMapping.YV12 || f.mapping == PixelMapping.I420
+        if (g != null && planar && g.ready) {
+            val uFirst = f.mapping == PixelMapping.I420
+            synchronized(rawLock) {
+                if (lastRaw.size < len) lastRaw = ByteArray(len)
+                System.arraycopy(frameBuf, 0, lastRaw, 0, len)
+                lastRawLen = len
+                lastRawW = w
+                lastRawH = h
+                lastRawUFirst = uFirst
+            }
+            g.submit(frameBuf, len, w, h, uFirst)
+            countFrame(f, w, h)
+            // 只有还挂着 Bitmap 消费者（实验录像旁路）时才走 CPU 转换
+            if (frameTap == null) {
+                lastBitmap = null
+                return
+            }
+        }
         val bmp: Bitmap? = try {
             when (f.mapping) {
                 PixelMapping.MJPEG -> BitmapFactory.decodeByteArray(frameBuf, 0, len)
@@ -1474,6 +1508,22 @@ class UvcCamera(private val ctx: Context) {
             Log.w(TAG, "decode returned null (format=${f.name} len=$len expected~${estimateFrameBytes(f.mapping, w, h)})")
             return
         }
+        if (!(g != null && planar && g.ready)) countFrame(f, w, h)
+        lastBitmap = bmp
+        try {
+            frameTap?.onUvcFrame(bmp, w, h, System.nanoTime() / 1000)
+        } catch (t: Throwable) {
+            Log.w(TAG, "frameTap failed", t)
+        }
+        try {
+            listener?.onFrame(bmp, len, fps)
+        } catch (t: Throwable) {
+            Log.w(TAG, "onFrame callback failed", t)
+        }
+    }
+
+    /** 帧率统计（每秒刷新，每 5 秒进一次 oplog） */
+    private fun countFrame(f: FormatDesc, w: Int, h: Int) {
         framesInWindow++
         totalFrames++
         val now = System.currentTimeMillis()
@@ -1485,19 +1535,11 @@ class UvcCamera(private val ctx: Context) {
             // 每 5 秒进一次 oplog，避免刷爆（crash 现场仍需能看到 UVC 是否在出流）
             fpsLogTick++
             if (fpsLogTick % 5 == 1) {
-                Oplog.logf("UVC", "fps=%.1f %s %dx%d frames=%d", fps, f.name, w, h, totalFrames)
+                Oplog.logf(
+                    "UVC", "fps=%.1f %s %dx%d frames=%d%s", fps, f.name, w, h, totalFrames,
+                    gl?.let { " " + it.stats() } ?: " cpu"
+                )
             }
-        }
-        lastBitmap = bmp
-        try {
-            frameTap?.onUvcFrame(bmp, w, h, System.nanoTime() / 1000)
-        } catch (t: Throwable) {
-            Log.w(TAG, "frameTap failed", t)
-        }
-        try {
-            listener?.onFrame(bmp, len, fps)
-        } catch (t: Throwable) {
-            Log.w(TAG, "onFrame callback failed", t)
         }
     }
 
@@ -1567,13 +1609,32 @@ class UvcCamera(private val ctx: Context) {
      * 直接拿 [currentBitmap] 去压缩可能存下半帧新、半帧旧的画面。
      */
     fun snapshotBitmap(): Bitmap? {
-        val live = lastBitmap ?: return null
+        val live = lastBitmap ?: return rawSnapshot()
         return try {
             synchronized(live) { live.copy(Bitmap.Config.ARGB_8888, false) }
         } catch (t: Throwable) {
             Log.e(TAG, "snapshot copy failed", t)
             null
         }
+    }
+
+    /** GPU 模式：从最近一帧原始 YUV 现转一张 Bitmap（只在拍照时付这一次 CPU） */
+    private fun rawSnapshot(): Bitmap? = try {
+        synchronized(rawLock) {
+            val w = lastRawW
+            val h = lastRawH
+            val ySize = w * h
+            val cSize = ySize / 4
+            if (w <= 0 || h <= 0 || lastRawLen < ySize + 2 * cSize) return null
+            val vOff = if (lastRawUFirst) ySize + cSize else ySize
+            val uOff = if (lastRawUFirst) ySize else ySize + cSize
+            val px = IntArray(ySize)
+            Yuv.yuv420ToArgb(px, lastRaw, uOff, vOff, w, h)
+            Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "raw snapshot failed", t)
+        null
     }
 
     /**
@@ -1707,6 +1768,10 @@ class UvcCamera(private val ctx: Context) {
         altSelected = false
         lastBitmap = null
         bmpPool.fill(null)
+        synchronized(rawLock) {
+            lastRaw = ByteArray(0)
+            lastRawLen = 0
+        }
         running = false
         optionList = emptyList()
         parsedFormats = emptyList()

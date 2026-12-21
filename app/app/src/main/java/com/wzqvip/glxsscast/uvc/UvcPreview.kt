@@ -1,80 +1,83 @@
 package com.wzqvip.glxsscast.uvc
 
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.util.Log
-import android.widget.ImageView
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.wzqvip.glxsscast.diag.Oplog
 
 /**
- * Compose 侧的 UVC 预览/拍照零件。**不修改 MainActivity**，要用时在任意 Composable 里写：
+ * Compose 侧的 UVC 预览零件（GPU 管线）：
  *
  * ```kotlin
- * val camera = rememberUvcCamera()
- * var status by remember { mutableStateOf("未连接") }
- *
- * // 连接（权限沿用 UsbLink 的请求流程；或直接调 usbManager.requestPermission）
- * Button(onClick = {
- *     val dev = camera.findDevice()
- *     if (dev != null && camera.hasPermission(dev)) {
- *         // 想和 UsbLink 共用一个连接就传 UsbLink.get(context).connection
- *         val ok = camera.open(dev)
- *         status = if (ok) camera.negotiatedInfo() else (camera.lastError() ?: "open failed")
- *         if (ok) camera.start()
- *     } else status = "无权限 / 未找到眼镜"
- * }) { Text("打开摄像头") }
- *
+ * val camera = rememberUvcCamera()      // 自带 CameraGl：camera.gl
  * UvcPreview(camera, Modifier.fillMaxWidth())
- * Text(status)
- * // 拍照：camera.snapshotBitmap() → GallerySaver.savePhoto(...)（见 MainActivity.takePhoto）
+ * // 拍照：camera.snapshotBitmap() → GallerySaver.savePhoto(...)
+ * // 录像：VideoRecorder.start(..., surfaceSink = { s, pts -> camera.gl?.setEncoder(s, pts) })
+ * // 眼镜：camera.gl?.setLcdSink(CameraLcdOut(usb))
  * ```
  */
 
 private const val TAG = "UvcPreview"
 
-/** 创建一个跟随 Composable 生命周期自动释放的 [UvcCamera] */
+/** 创建一个跟随 Composable 生命周期自动释放的 [UvcCamera]，并挂上 [CameraGl] */
 @Composable
 fun rememberUvcCamera(): UvcCamera {
     val ctx = LocalContext.current
     val camera = remember { UvcCamera(ctx.applicationContext) }
     DisposableEffect(camera) {
-        onDispose { camera.close() }
+        val gl = try {
+            CameraGl()
+        } catch (t: Throwable) {
+            // GL 起不来就退回 CPU 转换（旧路径仍然完整）
+            Oplog.logf("UVCGL", "init 失败，退回 CPU：%s", t.message)
+            null
+        }
+        camera.gl = gl?.takeIf { it.ready }
+        if (gl != null && !gl.ready) Oplog.logf("UVCGL", "init 未就绪，退回 CPU：%s", gl.lastError)
+        onDispose {
+            camera.close()
+            camera.gl = null
+            gl?.release()
+        }
     }
     return camera
 }
 
 /**
- * 实时预览。用 `AndroidView` 包一个 ImageView，帧到达时直接 `setImageBitmap`，
- * 不走 Compose 重组（否则每帧一次重组，640x480@30fps 会很难看）。
+ * 实时预览：TextureView 的 Surface 交给 [CameraGl]，GPU 直接画，不走 Bitmap。
+ * 没有 GL（初始化失败）时退回旧的 Bitmap 方式，画在同一个 TextureView 上。
  *
- * @param onError 收流侧上报的错误（例如设备在发无效 UVC 数据 → 固件状态异常），
- *                上层可以显示成一行提示；预览本身不会再把垃圾画成彩色噪点。
+ * @param onError 收流侧上报的错误（例如设备在发无效 UVC 数据 → 固件状态异常）
  */
 @Composable
 fun UvcPreview(
     camera: UvcCamera,
     modifier: Modifier = Modifier.fillMaxWidth(),
-    scaleType: ImageView.ScaleType = ImageView.ScaleType.FIT_CENTER,
     /** 仅该预览的 180° 翻转（独立于投屏/测试图，默认关）。 */
     flip180: Boolean = false,
     onError: (String) -> Unit = {}
 ) {
-    val holder = remember { mutableStateOf<ImageView?>(null) }
     val errorSink = rememberUpdatedState(onError)
+    val flip = rememberUpdatedState(flip180)
+    val holder = remember { arrayOfNulls<TextureView>(1) }
 
     DisposableEffect(camera) {
         val l = object : UvcCamera.Listener {
+            // 只在 CPU 回退模式下才会收到 Bitmap
             override fun onFrame(bitmap: Bitmap, frameBytes: Int, fps: Float) {
-                val iv = holder.value ?: return
-                // 每帧一个 Runnable 是这里唯一的小开销；要更省可以复用同一个 Runnable
-                iv.post { iv.setImageBitmap(bitmap) }
+                if (camera.gl != null) return
+                val tv = holder[0] ?: return
+                drawBitmap(tv, bitmap, flip.value)
             }
 
             override fun onError(message: String) {
@@ -83,25 +86,66 @@ fun UvcPreview(
             }
         }
         camera.listener = l
-        // 已经出过帧的话，立即显示最后一帧（重组/旋转后不至于黑屏）
-        camera.currentBitmap()?.let { holder.value?.setImageBitmap(it) }
         onDispose {
             if (camera.listener === l) camera.listener = null
         }
     }
 
+    camera.gl?.previewFlip180 = flip180
+
     AndroidView(
         factory = { c ->
-            ImageView(c).apply {
-                this.scaleType = scaleType
-                rotation = if (flip180) 180f else 0f
-                holder.value = this
+            TextureView(c).apply {
+                holder[0] = this
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    private var surface: Surface? = null
+
+                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                        val s = Surface(st)
+                        surface = s
+                        camera.gl?.setPreview(s)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        // 同步解绑：返回后 GL 不再引用这个 Surface
+                        camera.gl?.setPreview(null)
+                        surface?.release()
+                        surface = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                }
             }
         },
         modifier = modifier,
-        update = {
-            holder.value = it
-            it.rotation = if (flip180) 180f else 0f
-        }
+        update = { holder[0] = it }
     )
+}
+
+/** CPU 回退：在 TextureView 上按比例画一张 Bitmap（读线程上调用） */
+private fun drawBitmap(tv: TextureView, bmp: Bitmap, flip180: Boolean) {
+    val canvas = try {
+        tv.lockCanvas()
+    } catch (t: Throwable) {
+        null
+    } ?: return
+    try {
+        canvas.drawColor(android.graphics.Color.BLACK)
+        val sw = bmp.width.toFloat()
+        val sh = bmp.height.toFloat()
+        val scale = minOf(canvas.width / sw, canvas.height / sh)
+        val dw = sw * scale
+        val dh = sh * scale
+        val left = (canvas.width - dw) / 2
+        val top = (canvas.height - dh) / 2
+        if (flip180) canvas.rotate(180f, canvas.width / 2f, canvas.height / 2f)
+        synchronized(bmp) {
+            canvas.drawBitmap(bmp, null, android.graphics.RectF(left, top, left + dw, top + dh), null)
+        }
+    } finally {
+        tv.unlockCanvasAndPost(canvas)
+    }
 }

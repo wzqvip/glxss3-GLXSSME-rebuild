@@ -9,7 +9,7 @@
 
 | 问题 | 原厂怎么做 | 和我们的差距 |
 |---|---|---|
-| 眼镜上显示什么 | **只投 HUD**（黑底 + 录像计时 + 分辨率 / FOV / 测光图标），**不投摄像头画面** | 我们目前也没把摄像头投到眼镜上 |
+| 眼镜上显示什么 | **只投 HUD**（黑底 + 录像计时 + 分辨率 / FOV / 测光图标），**不投摄像头画面** | 我们新增了「摄像头画面投到眼镜」（GPU 读回 640×400） |
 | 为什么录像流畅 | 解码、预览、编码全在 native + GPU：YV12 → `ANativeWindow`，GL 把同一帧分发到手机预览和 `MediaCodec` 输入 Surface，Java 层不碰像素 | 我们在 Kotlin 里逐像素 YUV→ARGB，再 `Bitmap` → 编码器；640×480 约 17–20 fps，1280×720 只有约 7 fps，CPU 占用约 70% |
 | FOV 三档 | 流**不停**，按"请求帧率"重新 probe/commit；固件把几个特殊帧率当成 FOV 档位，输出分辨率不变 | 已加实验接口 `UvcCamera.setFov()`，还没在真机上验证 |
 
@@ -58,7 +58,7 @@ startCaptureScreen(1)                   → LCDService 读 VirtualDisplay 的帧
 | YV12 640×480 | 17–20 fps（同时手机投屏 10 fps） | 原厂标称 30 |
 | YV12 1280×720 | 约 7 fps，App CPU 约 70% | 帧大小 1382400 B，组帧正常，纯 CPU 瓶颈 |
 
-要做到原厂的效果，方向是：**YV12 三个平面直接当 GL 纹理上传，片元着色器做 BT.601 full range 转 RGB**，
+**已实现（2026-12-21）**，见 [ch-app.md §2.1.2](ch-app.md)。原方案：**YV12 三个平面直接当 GL 纹理上传，片元着色器做 BT.601 full range 转 RGB**，
 再用 EGL 把同一帧画到 ① 手机预览 Surface ② `MediaCodec` 输入 Surface ③（可选）一个 640×400 的
 `ImageReader`，给眼镜 LCD 用。这样转换和缩放都在 GPU 上，CPU 只剩 USB 收包。
 

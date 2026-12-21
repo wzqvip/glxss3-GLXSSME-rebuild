@@ -88,6 +88,106 @@ object ExpHarness {
     }
 
     /** 把当前 UVC 帧存成 PNG（验证解码画面用） */
+    /**
+     * GPU 管线自检：640×480 YV12 合成彩条（每帧右移 4 px）按 30 fps 送进 UI 摄像头的 [CameraGl]，
+     * 同时用 Surface 模式录 MP4，并抓一帧眼镜读回（640×400 RGBA）存 PNG。
+     * 返回各色条中心像素（读回值 vs 期望值），用来核对着色器的颜色转换。
+     */
+    fun glSelfTest(ctx: Context, seconds: Int): String {
+        val cam = uiCamera ?: return "gl selftest: UI 摄像头卡片没打开"
+        val gl = cam.gl ?: return "gl selftest: 没有 GL（退回了 CPU）"
+        if (cam.isRunning) return "gl selftest: 摄像头正在出流，先关掉"
+        if (gl.hasLcdSink()) return "gl selftest: 眼镜输出正在用，先关掉"
+        val w = 640
+        val h = 480
+        // 8 条：白 黄 青 绿 品 红 蓝 黑
+        val rgb = arrayOf(
+            intArrayOf(255, 255, 255), intArrayOf(255, 255, 0), intArrayOf(0, 255, 255),
+            intArrayOf(0, 255, 0), intArrayOf(255, 0, 255), intArrayOf(255, 0, 0),
+            intArrayOf(0, 0, 255), intArrayOf(0, 0, 0)
+        )
+        val yuv = rgb.map { (r, g, b) ->
+            val y = 0.299 * r + 0.587 * g + 0.114 * b
+            val u = (b - y) * 0.564 + 128
+            val v = (r - y) * 0.713 + 128
+            intArrayOf(
+                y.toInt().coerceIn(0, 255), u.toInt().coerceIn(0, 255), v.toInt().coerceIn(0, 255)
+            )
+        }
+        val frame = ByteArray(w * h * 3 / 2)
+        fun fill(shift: Int) {
+            val ySize = w * h
+            val cSize = ySize / 4
+            for (x in 0 until w) {
+                val c = yuv[(((x + shift) % w) * 8) / w]
+                for (yy in 0 until h) frame[yy * w + x] = c[0].toByte()
+                if (x % 2 == 0) {
+                    for (yy in 0 until h / 2) {
+                        frame[ySize + yy * (w / 2) + x / 2] = c[2].toByte()          // V
+                        frame[ySize + cSize + yy * (w / 2) + x / 2] = c[1].toByte()  // U
+                    }
+                }
+            }
+        }
+        var captured: ByteArray? = null
+        gl.setLcdSink(com.wzqvip.glxsscast.uvc.CameraGl.RgbaSink { buf, lw, lh ->
+            if (captured == null) {
+                val a = ByteArray(lw * lh * 4)
+                buf.get(a)
+                captured = a
+            }
+        })
+        val rec = VideoRecorder(ctx)
+        val err = rec.start(RecordSource.UVC, w, h, surfaceSink = { s, pts -> gl.setEncoder(s, w, h, pts) })
+        val t0 = System.currentTimeMillis()
+        var n = 0
+        val total = seconds.coerceIn(1, 30) * 30
+        var submitted = 0
+        val drawn0 = gl.framesDrawn
+        while (n < total) {
+            if (n == 0) fill(0) else if (n % 3 == 0) fill(n * 4)
+            if (gl.submit(frame, frame.size, w, h, uFirst = false)) submitted++
+            n++
+            val next = t0 + n * 1000L / 30
+            val d = next - System.currentTimeMillis()
+            if (d > 0) Thread.sleep(d)
+        }
+        Thread.sleep(200)
+        if (err == null) rec.stop()
+        gl.setLcdSink(null)
+        val cap = captured
+        val sb = StringBuilder()
+        sb.append("gl selftest: submitted=$submitted drawn=${gl.framesDrawn - drawn0} ${gl.stats()}")
+        sb.append(if (err != null) " rec失败=$err" else " rec=${rec.summary()}")
+        if (cap != null) {
+            // 第一帧未移位：条 i 中心 x = (i + 0.5) * 80（640×480 等比放到 640×400 → 533 宽，居中）
+            val dw = 400 * w / h
+            val left = (640 - dw) / 2
+            for (i in 0 until 8) {
+                val x = left + ((i + 0.5) * dw / 8).toInt()
+                val o = (200 * 640 + x) * 4
+                sb.append(String.format(
+                    Locale.US, " [%d:%d,%d,%d/%d,%d,%d]", i,
+                    cap[o].toInt() and 255, cap[o + 1].toInt() and 255, cap[o + 2].toInt() and 255,
+                    rgb[i][0], rgb[i][1], rgb[i][2]
+                ))
+            }
+            try {
+                val bmp = android.graphics.Bitmap.createBitmap(640, 400, android.graphics.Bitmap.Config.ARGB_8888)
+                bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(cap))
+                val dir = File(ctx.getExternalFilesDir(null), "selftest").apply { mkdirs() }
+                val f = File(dir, "gl_lcd.png")
+                f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                sb.append(" png=").append(f.absolutePath)
+            } catch (t: Throwable) {
+                sb.append(" png失败=").append(t.message)
+            }
+        } else {
+            sb.append(" 眼镜读回没抓到帧")
+        }
+        return sb.toString().also { Oplog.log("EXP", it) }
+    }
+
     fun uvcFov(level: Int): String {
         val cam = activeCamera() ?: return "fov: no camera"
         val err = cam.setFov(level)

@@ -123,6 +123,11 @@ class MainActivity : ComponentActivity() {
     private var flip180 by mutableStateOf(false)
     /** UVC 预览独立翻转（默认关，不影响投屏/测试图） */
     private var uvcFlip180 by mutableStateOf(false)
+    /** 摄像头画面投到眼镜（GPU 管线读回 640×400 → LCD） */
+    private var uvcToGlasses by mutableStateOf(false)
+    private var uvcLcdOut: com.wzqvip.glxsscast.uvc.CameraLcdOut? = null
+    /** FOV 档位（0/1/2 = 1.0×/1.5×/2.0×），只在 1280×720 / 1920×1080 有效 */
+    private var uvcFov by mutableStateOf(0)
 
     // ---- 画面调整 ----
     private var zoom by mutableStateOf(1f)
@@ -1394,6 +1399,39 @@ class MainActivity : ComponentActivity() {
     // 投屏 / 画面调整
     // ==================================================================
 
+    /**
+     * 摄像头画面投到眼镜：开 = 停手机投屏 → 点亮 LCD → GL 读回挂到 [CameraLcdOut]；
+     * 关 = 解绑并把 LCD 切回待机显示模式。
+     */
+    private fun setUvcToGlasses(cam: UvcCamera?, on: Boolean) {
+        val gl = cam?.gl
+        if (on) {
+            if (gl == null) {
+                status = "摄像头 GPU 管线没起来，不能投到眼镜"
+                return
+            }
+            if (!usb.isOpen) {
+                status = "眼镜未连接"
+                return
+            }
+            if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
+            val out = uvcLcdOut ?: com.wzqvip.glxsscast.uvc.CameraLcdOut(usb).also { uvcLcdOut = it }
+            if (!out.start()) {
+                status = "摄像头投眼镜失败：${out.lastError}"
+                return
+            }
+            gl.setLcdSink(out)
+            uvcToGlasses = true
+            status = "摄像头画面已投到眼镜"
+        } else {
+            gl?.setLcdSink(null)
+            uvcLcdOut?.stop()
+            uvcLcdOut = null
+            uvcToGlasses = false
+            status = "已停止摄像头投眼镜"
+        }
+    }
+
     /** 停投屏：Android 12+ 后台 startService 可能抛 ForegroundServiceStartNotAllowed */
     private fun stopCastService() {
         try {
@@ -1618,6 +1656,7 @@ class MainActivity : ComponentActivity() {
             val sel = res.first
             if (sel != null) {
                 uvcSelected = sel
+                uvcFov = 0  // 重新 probe 后固件回到默认视场
                 prefs.saveUvc(sel.formatName, sel.width, sel.height)
             }
             status = res.second
@@ -1974,10 +2013,13 @@ class MainActivity : ComponentActivity() {
         }
         // 摄像头录像带眼镜麦克风；预览翻转 180° 时写旋转标记，播放方向与预览一致
         val isUvc = src == RecordSource.UVC
+        // GPU 管线：编码器的输入 Surface 直接交给 CameraGl 画，不经过 CPU
+        val gl = if (isUvc) activeUvc?.gl else null
         val err = recorder.start(
             src, w, h,
             withAudio = isUvc,
-            rotationDegrees = if (isUvc && uvcFlip180) 180 else 0
+            rotationDegrees = if (isUvc && uvcFlip180) 180 else 0,
+            surfaceSink = gl?.let { g -> { s, pts -> g.setEncoder(s, w, h, pts) } }
         )
         if (err != null) {
             recInfo = "录像启动失败: $err"
@@ -1986,7 +2028,7 @@ class MainActivity : ComponentActivity() {
         }
         if (src == RecordSource.CAST) {
             com.wzqvip.glxsscast.cast.CastService.frameTap = recorder
-        } else {
+        } else if (gl == null) {
             activeUvc?.frameTap = recorder
         }
         recPath = recorder.outputFile?.absolutePath ?: ""
@@ -2621,6 +2663,7 @@ class MainActivity : ComponentActivity() {
                                 if (recorder.isRecording && recorder.source == RecordSource.UVC) {
                                     runCatching { stopRecording() }
                                 }
+                                if (uvcToGlasses) runCatching { setUvcToGlasses(cam, false) }
                                 if (activeUvc === cam) activeUvc = null
                             }
                         }
@@ -2725,6 +2768,60 @@ class MainActivity : ComponentActivity() {
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "摄像头画面投到眼镜（会停止手机投屏）",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Switch(
+                                    checked = uvcToGlasses,
+                                    onCheckedChange = { setUvcToGlasses(cam, it) }
+                                )
+                            }
+                            // FOV 三档（原厂 setFov：1280×720 / 1920×1080 下按"请求帧率"切视场）
+                            val (fw, fh) = cam.currentSize()
+                            val fovOk = (fw == 1280 && fh == 720) || (fw == 1920 && fh == 1080)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                            ) {
+                                Text("视场", style = MaterialTheme.typography.bodySmall)
+                                listOf("1.0×", "1.5×", "2.0×").forEachIndexed { i, label ->
+                                    val sel = uvcFov == i
+                                    OutlinedButton(
+                                        onClick = {
+                                            val err = cam.setFov(i)
+                                            if (err == null) {
+                                                uvcFov = i
+                                                status = "视场 $label"
+                                            } else {
+                                                status = "切视场失败：$err"
+                                            }
+                                        },
+                                        enabled = fovOk && cam.isRunning,
+                                        colors = if (sel && fovOk) {
+                                            androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
+                                                containerColor = MaterialTheme.colorScheme.secondaryContainer
+                                            )
+                                        } else {
+                                            androidx.compose.material3.ButtonDefaults.outlinedButtonColors()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text(label) }
+                                }
+                            }
+                            if (!fovOk) {
+                                Text(
+                                    "视场切换只在 1280×720 / 1920×1080 档位可用（原厂同样限制）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             OutlinedButton(
                                 onClick = { startUvc(cam) },
                                 modifier = Modifier.fillMaxWidth()

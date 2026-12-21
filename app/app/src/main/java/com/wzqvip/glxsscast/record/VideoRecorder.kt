@@ -8,6 +8,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Environment
 import android.util.Log
+import android.view.Surface
 import com.wzqvip.glxsscast.cast.CastFrameTap
 import com.wzqvip.glxsscast.uvc.UvcFrameTap
 import java.io.File
@@ -115,6 +116,14 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
     @Volatile private var mux: Mux? = null
     private var wantAudio = false
     private var orientation = 0
+
+    /**
+     * Surface 输入模式（UVC GPU 管线）：编码器 `createInputSurface()`，由 [CameraGl] 直接往里画，
+     * 不经过 CPU 的 RGBA→YUV。回调在录像线程上调用：给出 Surface 和 PTS 时钟；停止前传 null 解绑。
+     */
+    private var surfaceSink: ((Surface?, (() -> Long)?) -> Unit)? = null
+    /** 是否为 Surface 输入模式 */
+    val surfaceMode: Boolean get() = surfaceSink != null
 
     private var yuvBuf = ByteArray(0)
     private var inputPacketSize = 0
@@ -224,7 +233,8 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
     @Synchronized
     fun start(
         src: RecordSource, w: Int, h: Int,
-        withAudio: Boolean = false, rotationDegrees: Int = 0
+        withAudio: Boolean = false, rotationDegrees: Int = 0,
+        surfaceSink: ((Surface?, (() -> Long)?) -> Unit)? = null
     ): String? {
         if (isRecording || running) return "已在录像"
         if (w <= 0 || h <= 0) return "无效分辨率 ${w}x$h"
@@ -254,6 +264,7 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         audioNote = ""
         wantAudio = withAudio
         orientation = rotationDegrees
+        this.surfaceSink = surfaceSink
         mux = null
         startedAtMs = System.currentTimeMillis()
         stoppedAtMs = 0
@@ -264,7 +275,7 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         queue.clear()
         synchronized(freeLock) {
             freeBuffers.clear()
-            repeat(POOL_SIZE) { freeBuffers.add(ByteArray(w * h * 4)) }
+            if (surfaceSink == null) repeat(POOL_SIZE) { freeBuffers.add(ByteArray(w * h * 4)) }
         }
 
         val latch = CountDownLatch(1)
@@ -337,8 +348,10 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         var audio: AudioCapture? = null
         var m: Mux? = null
         var fatal = ""
+        var inSurface: Surface? = null
+        val sink = surfaceSink
         try {
-            val setup = openEncoder() ?: throw IllegalStateException(
+            val setup = (if (sink != null) openSurfaceEncoder() else openEncoder()) ?: throw IllegalStateException(
                 startError.ifEmpty { "找不到可用的 H.264 编码器配置 ($width×$height)" }
             )
             codec = setup.codec
@@ -354,8 +367,31 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
                     m.dropAudio()
                 }
             }
+            if (sink != null) {
+                inSurface = setup.codec.createInputSurface()
+                codec.start()
+                sink(inSurface) { System.nanoTime() - originNanos }
+            }
             ready = true
             startLatch?.countDown()
+
+            if (sink != null) {
+                while (running) {
+                    if (m.waitingForAudio() && System.currentTimeMillis() - m.videoAddedAtMs > 2000) {
+                        audioNote = "无声音：音频编码器无输出"
+                        m.dropAudio()
+                    }
+                    drain(codec, st, 10_000)
+                }
+                // 先让 GL 停止往这个 Surface 画，再送 EOS
+                sink(null, null)
+                codec.signalEndOfInputStream()
+                val deadline = System.currentTimeMillis() + 1500
+                while (System.currentTimeMillis() < deadline) {
+                    if (drain(codec, st, 10_000)) break
+                }
+                return
+            }
 
             var lastFeedPts = 0L
             while (running) {
@@ -384,6 +420,12 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
             fatal = t.message ?: t.toString()
             Log.e(TAG, "record loop failed", t)
         } finally {
+            if (sink != null) {
+                try {
+                    sink(null, null)
+                } catch (_: Throwable) {
+                }
+            }
             try {
                 codec?.stop()
             } catch (t: Throwable) {
@@ -391,6 +433,10 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
             }
             try {
                 codec?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                inSurface?.release()
             } catch (_: Throwable) {
             }
             // 先停音频（它会把 AAC 尾巴写进 muxer），再收 muxer
@@ -573,6 +619,67 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
             }
         }
         return null
+    }
+
+    /** 支持当前尺寸的 H.264 编码器，硬件优先；找不到返回 null（交给 createEncoderByType） */
+    private fun pickSurfaceEncoderName(): String? {
+        val list = try {
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+        } catch (t: Throwable) {
+            return null
+        }
+        val cands = list.filter { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(MIME, ignoreCase = true) } &&
+                try {
+                    info.getCapabilitiesForType(MIME).videoCapabilities.isSizeSupported(width, height)
+                } catch (_: Throwable) {
+                    false
+                }
+        }
+        fun hw(info: MediaCodecInfo): Boolean =
+            if (android.os.Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
+            else !info.name.startsWith("c2.android.") && !info.name.startsWith("OMX.google.")
+        return (cands.firstOrNull { hw(it) } ?: cands.firstOrNull())?.name
+    }
+
+    /** Surface 输入的 H.264 编码器（configure 后由调用方 createInputSurface + start） */
+    private fun openSurfaceEncoder(): EncoderSetup? {
+        var codec: MediaCodec? = null
+        return try {
+            // 优先硬件编码器（有的 ROM 上 createEncoderByType 会先给 Google 软编 c2.android.*）
+            val name = pickSurfaceEncoderName()
+            codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MIME)
+            val vc = codec.codecInfo.getCapabilitiesForType(MIME).videoCapabilities
+            if (!vc.isSizeSupported(width, height)) {
+                codec.release()
+                startError = "编码器不支持 ${width}×$height"
+                return null
+            }
+            // 码率按像素数放大：640×480 = 3 Mbps，1280×720 ≈ 9 Mbps
+            val bitrate = (DESIRED_BITRATE.toLong() * width * height / (640 * 480))
+                .coerceAtLeast(DESIRED_BITRATE.toLong()).toInt()
+                .coerceIn(vc.bitrateRange.lower, vc.bitrateRange.upper)
+            val cf = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            val fmt = MediaFormat.createVideoFormat(MIME, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, cf)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL)
+            }
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            colorFormat = cf
+            codecName = codec.name
+            Log.i(TAG, "surface encoder ${codec.name} ${width}x$height bitrate=$bitrate")
+            EncoderSetup(codec, Kind.NONE, cf, codec.name)
+        } catch (t: Throwable) {
+            Log.w(TAG, "surface encoder failed", t)
+            startError = "Surface 编码器启动失败: ${t.message}"
+            try {
+                codec?.release()
+            } catch (_: Throwable) {
+            }
+            null
+        }
     }
 
     /** 把 RGBA 帧写进 input buffer（Image 路径按系统给的 stride 写，最稳） */
