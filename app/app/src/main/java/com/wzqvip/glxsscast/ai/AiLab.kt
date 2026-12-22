@@ -16,8 +16,6 @@ import com.wzqvip.glxsscast.diag.Oplog
 import com.wzqvip.glxsscast.usb.UsbLink
 import com.wzqvip.glxsscast.uvc.UvcCamera
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * 高级页的「扫码和 AI 实验」：
@@ -27,16 +25,11 @@ import java.nio.ByteOrder
 object AiLab {
     const val FW = "g26.img"
     const val QR_MODEL = "qr.bin"
-    private const val DIGIT_MODEL = "digits.mcvm.bin"
     /** chuanqi305/MobileNet-SSD，由 tools/ssd_convert.py 转换 */
     private const val OBJECT_MODEL = "mobilenet_ssd.mcvm.bin"
     private const val SERVICE = 1
-    /** 数字识别取画面中央这么大一块 */
-    private const val CROP = 200
-    private const val DIGIT_SIZE = 48
     const val MODE_QR = 0
-    const val MODE_DIGIT = 1
-    const val MODE_OBJECT = 2
+    const val MODE_OBJECT = 1
     /** 摄像头画面（固件直显）+ 框 / 只有框 / 关屏 */
     const val SCREEN_CAMERA = 0
     const val SCREEN_BOXES = 1
@@ -53,6 +46,10 @@ object AiLab {
     var mode by mutableStateOf(MODE_QR)
     /** AI 固件下眼镜屏幕显示什么 */
     var screen by mutableStateOf(SCREEN_CAMERA)
+    /** 物体识别只显示这些种类（[SsdDecoder.NAMES] 的序号） */
+    var types by mutableStateOf(SsdDecoder.ALL)
+    /** 物体识别只看画面正中的一半（宽高各一半），小的、远的更容易认出 */
+    var zoom by mutableStateOf(false)
     var info by mutableStateOf("")
         private set
     var preview by mutableStateOf<Bitmap?>(null, androidx.compose.runtime.neverEqualPolicy())
@@ -250,6 +247,8 @@ object AiLab {
     }
 
     private fun loop(app: Context, ai: G26Ai, lock: Object, latest: ByteArray, frame: ByteArray, glass: Glass) {
+        var fails = 0
+        var sent = 0
         while (!stop) {
             if (mode == MODE_QR && !File(app.filesDir, QR_MODEL).isFile) {
                 post { mode = MODE_OBJECT }
@@ -257,12 +256,11 @@ object AiLab {
                 continue
             }
             val m = mode
+            val z = zoom && m == MODE_OBJECT
             val body = if (m == MODE_OBJECT) {
-                G26Ai.loadBody(app.assets.open(OBJECT_MODEL).use { it.readBytes() }, G26Ai.SRC_CAMERA, 1)
-            } else if (m == MODE_QR) {
-                G26Ai.loadBody(File(app.filesDir, QR_MODEL).readBytes(), G26Ai.SRC_CAMERA, 1, keepFrame = true)
+                G26Ai.loadBody(app.assets.open(OBJECT_MODEL).use { it.readBytes() }, if (z) G26Ai.SRC_HOST else G26Ai.SRC_CAMERA, if (z) 2 else 1)
             } else {
-                G26Ai.loadBody(app.assets.open(DIGIT_MODEL).use { it.readBytes() }, G26Ai.SRC_HOST, 2)
+                G26Ai.loadBody(File(app.filesDir, QR_MODEL).readBytes(), G26Ai.SRC_CAMERA, 1, keepFrame = true)
             }
             for ((sub, b) in listOf(G26Ai.LOAD to body, G26Ai.START to ByteArray(0))) {
                 val r = if (ai.send(SERVICE, sub, b)) ai.await(SERVICE, sub, 5000) else null
@@ -271,28 +269,26 @@ object AiLab {
                     return
                 }
             }
-            say(when (m) {
-                MODE_QR -> "眼镜正在找二维码"
-                MODE_OBJECT -> "眼镜正在识别物体：人、猫狗、车、瓶子、椅子等 20 类"
-                else -> "把一个数字放进画面中央的方框"
-            })
+            say(if (m == MODE_QR) "眼镜正在找二维码" else "眼镜正在识别物体")
             var names = ""
             var shown = emptyList<SsdDecoder.Hit>()
-            var fails = 0
-            var last = -1
-            var same = 0
             var t = System.nanoTime()
-            while (!stop && mode == m) {
+            while (!stop && mode == m && (m != MODE_OBJECT || zoom == z)) {
                 val boxes = ArrayList<Pair<RectF, String>>()
-                if (m == MODE_DIGIT) {
+                if (z) {
                     synchronized(lock) { lock.wait(500); System.arraycopy(latest, 0, frame, 0, frame.size) }
-                    t = System.nanoTime()
-                    if (!ai.send(SERVICE, G26Ai.FRAME, digitInput(frame))) { say("USB 已断开"); return }
+                    val t0 = System.nanoTime()
+                    val input = G26Ai.centerInput(frame, SsdDecoder.SIZE)
+                    val t1 = System.nanoTime()
+                    if (!ai.send(SERVICE, G26Ai.FRAME, input)) { say("USB 已断开"); return }
+                    if (sent++ % 50 == 0) Oplog.logf("AI", "送图：转换 %d ms，发送 %d ms", (t1 - t0) / 1_000_000, (System.nanoTime() - t1) / 1_000_000)
                 }
-                val r = ai.await(SERVICE, G26Ai.RESULT, 3000)
+                val r = ai.await(SERVICE, G26Ai.RESULT, 1500)
                 if (r == null) {
-                    if (++fails >= 3) { say("眼镜没有返回结果"); return }
-                    continue
+                    // 切换模型时偶尔会卡住，重新上传一次通常就好
+                    Oplog.logf("AI", "等不到结果，重新上传模型（第 %d 次）", ++fails)
+                    if (fails >= 4) { say("眼镜没有返回结果"); return }
+                    break
                 }
                 fails = 0
                 val ms = (System.nanoTime() - t) / 1_000_000
@@ -312,26 +308,18 @@ object AiLab {
                         QrDecoder.decode(frame, G26Ai.WIDTH, x0, y0, x1 - x0, y1 - y0)?.let { found(it) }
                     }
                     line = "每帧 $ms ms，找到 ${det.size} 个"
-                } else if (m == MODE_OBJECT) {
-                    val v = G26Ai.tensors(r).firstOrNull()?.data ?: continue
-                    val all = SsdDecoder.decode(v, 0.35f) ?: run { say("模型输出的长度不对"); return }
-                    val hits = SsdDecoder.steady(shown, all)
-                    shown = hits
-                    synchronized(lock) { System.arraycopy(latest, 0, frame, 0, frame.size) }
-                    for (h in hits) boxes += RectF(h.l, h.t, h.r, h.b) to "${h.name} ${(h.score * 100).toInt()}%"
-                    val now = hits.map { it.name }.sorted().joinToString("、")
-                    if (now != names) { names = now; Oplog.log("AI", "物体：" + now.ifEmpty { "无" }) }
-                    line = "每帧 $ms ms，" + if (hits.isEmpty()) "没有认出物体" else hits.joinToString("、") { "${it.name} ${(it.score * 100).toInt()}%" }
                 } else {
-                    val s = G26Ai.tensors(r).firstOrNull()?.data ?: continue
-                    val (d, ok) = digit(s)
-                    val now = if (ok) d else -1
-                    same = if (now == last) same + 1 else 0
-                    last = now
-                    if (same == 5) Oplog.logf("AI", if (ok) "数字 %d 得分 %.2f" else "没有数字（%d %.2f）", d, s[d])
-                    val hx = CROP / 2f / G26Ai.WIDTH; val hy = CROP / 2f / G26Ai.HEIGHT
-                    boxes += RectF(.5f - hx, .5f - hy, .5f + hx, .5f + hy) to if (ok) "$d" else "?"
-                    line = (if (ok) "数字 $d" else "不确定") + "，得分 %.2f，来回 $ms ms".format(s[d])
+                    val v = G26Ai.tensors(r).firstOrNull()?.data ?: continue
+                    val all = SsdDecoder.decode(v, 0.35f, types) ?: run { say("模型输出的长度不对"); return }
+                    val hits = SsdDecoder.steady(shown.filter { it.type in types }, all)
+                    shown = hits
+                    if (!z) synchronized(lock) { System.arraycopy(latest, 0, frame, 0, frame.size) }
+                    if (z) boxes += RectF(.25f, .25f, .75f, .75f) to ""
+                    fun at(v: Float) = if (z) .25f + v / 2 else v
+                    for (h in hits) boxes += RectF(at(h.l), at(h.t), at(h.r), at(h.b)) to "${h.name} ${(h.score * 100).toInt()}%"
+                    val now = SsdDecoder.summary(hits)
+                    if (now != names) { names = now; Oplog.log("AI", "物体：" + now.ifEmpty { "无" }) }
+                    line = "每帧 $ms ms，" + now.ifEmpty { "没有找到选中的种类" }
                 }
                 glass.update(screen, boxes)
                 val bmp = draw(frame, boxes)
@@ -347,27 +335,6 @@ object AiLab {
         val a = t.firstOrNull()?.data ?: return emptyList()
         return (0 until a.size / 7).map { it * 7 }.filter { a[it + 2] >= min && a[it + 5] > a[it + 3] && a[it + 6] > a[it + 4] }
             .map { a[it + 2] to RectF(a[it + 3], a[it + 4], a[it + 5], a[it + 6]) }
-    }
-
-    /** 最高分要领先第二名 3 分（约 95%）才算数；@return 数字、是否可信 */
-    internal fun digit(s: FloatArray): Pair<Int, Boolean> {
-        val o = s.indices.sortedByDescending { s[it] }
-        return o[0] to (s[o[0]] - s[o[1]] > 3f)
-    }
-
-    /** 中央方块缩到 48×48 灰度，三通道相同，(v−127.5)/127.5，fp16 */
-    private fun digitInput(f: ByteArray): ByteArray {
-        val b = ByteBuffer.allocate(DIGIT_SIZE * DIGIT_SIZE * 6).order(ByteOrder.LITTLE_ENDIAN)
-        val x0 = (G26Ai.WIDTH - CROP) / 2; val y0 = (G26Ai.HEIGHT - CROP) / 2
-        for (y in 0 until DIGIT_SIZE) for (x in 0 until DIGIT_SIZE) {
-            val l = x0 + x * CROP / DIGIT_SIZE; val r = x0 + (x + 1) * CROP / DIGIT_SIZE
-            val t = y0 + y * CROP / DIGIT_SIZE; val e = y0 + (y + 1) * CROP / DIGIT_SIZE
-            var s = 0
-            for (j in t until e) for (i in l until r) s += f[j * G26Ai.WIDTH + i].toInt() and 0xFF
-            val h = G26Ai.toHalf((s.toFloat() / ((r - l) * (e - t)) - 127.5f) / 127.5f).toShort()
-            repeat(3) { b.putShort(h) }
-        }
-        return b.array()
     }
 
     private val paint = Paint().apply { color = Color.GREEN; strokeWidth = 3f; textSize = 26f; isAntiAlias = true }

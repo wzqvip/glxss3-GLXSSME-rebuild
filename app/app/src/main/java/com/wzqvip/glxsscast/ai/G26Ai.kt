@@ -294,6 +294,42 @@ class G26Ai private constructor(
             }
         }
 
+        /** 0–255 → (v−127.5)/127.5 的 fp16 */
+        private val norm by lazy { ShortArray(256) { toHalf((it - 127.5f) / 127.5f).toShort() } }
+
+        /** 1280×720 I420 正中 640×360 → [size]×[size]，BGR 交错、fp16，作为主机送图的输入 */
+        fun centerInput(f: ByteArray, size: Int): ByteArray {
+            val out = ByteArray(size * size * 6)
+            val w = WIDTH / 2; val h = HEIGHT / 2
+            val ys = WIDTH * HEIGHT
+            // 每个输出点取 2×2 个亮度平均；预先算好列号
+            val xs = IntArray(size) { w / 2 + (it * w + w / 2) / size }
+            val lut = norm
+            var o = 0
+            for (y in 0 until size) {
+                val row = h / 2 + minOf((y * h + h / 2) / size, h - 2)
+                val a = row * WIDTH
+                val d = a + WIDTH
+                val cr = ys + (row / 2) * w
+                for (k in 0 until size) {
+                    val x = xs[k]
+                    val l = ((f[a + x].toInt() and 255) + (f[a + x + 1].toInt() and 255) +
+                        (f[d + x].toInt() and 255) + (f[d + x + 1].toInt() and 255) + 2) shr 2
+                    val u = (f[cr + x / 2].toInt() and 255) - 128
+                    val v = (f[cr + ys / 4 + x / 2].toInt() and 255) - 128
+                    val bl = l + (u * 454 shr 8); val gr = l - (u * 88 + v * 183 shr 8); val re = l + (v * 359 shr 8)
+                    val p = lut[if (bl < 0) 0 else if (bl > 255) 255 else bl].toInt()
+                    val q = lut[if (gr < 0) 0 else if (gr > 255) 255 else gr].toInt()
+                    val r = lut[if (re < 0) 0 else if (re > 255) 255 else re].toInt()
+                    out[o] = p.toByte(); out[o + 1] = (p shr 8).toByte()
+                    out[o + 2] = q.toByte(); out[o + 3] = (q shr 8).toByte()
+                    out[o + 4] = r.toByte(); out[o + 5] = (r shr 8).toByte()
+                    o += 6
+                }
+            }
+            return out
+        }
+
         fun tensors(result: ByteArray, from: Int = 2): List<Tensor> {
             val b = ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN)
             b.position(from)

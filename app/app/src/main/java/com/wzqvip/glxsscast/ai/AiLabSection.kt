@@ -11,10 +11,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -55,7 +57,11 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
     }
     if (AiLab.status.isNotEmpty()) Text(AiLab.status, style = MaterialTheme.typography.bodyMedium)
     if (AiLab.aiOn) {
-        ChoiceRow("识别", listOf("二维码", "数字", "物体"), AiLab.mode) { AiLab.mode = it }
+        ChoiceRow("识别", listOf("二维码", "物体"), AiLab.mode) { AiLab.mode = it }
+        if (AiLab.mode == AiLab.MODE_OBJECT) {
+            TypePicker()
+            ChoiceRow("范围", listOf("全画面", "中间放大"), if (AiLab.zoom) 1 else 0) { AiLab.zoom = it == 1 }
+        }
         ChoiceRow("眼镜", listOf("画面+框", "只有框", "关"), AiLab.screen) { AiLab.screen = it }
         AiLab.preview?.let {
             Image(it.asImageBitmap(), "眼镜摄像头画面", Modifier.fillMaxWidth().aspectRatio(16f / 9f))
@@ -107,5 +113,24 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         for (m in miss) OutlinedButton(
             onClick = { target = m; pick.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()
         ) { Text(if (m == AiLab.FW) "导入 G26 固件（.img）" else "导入 QRScanner.bin") }
+    }
+}
+
+/** 物体种类：一键全部 / 只认人，或逐个勾选 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun TypePicker() {
+    val t = AiLab.types
+    var custom by remember { mutableStateOf(t != SsdDecoder.ALL && t != setOf(SsdDecoder.PERSON)) }
+    ChoiceRow("种类", listOf("全部", "只认人", "自选"), if (custom) 2 else if (t == SsdDecoder.ALL) 0 else 1) {
+        custom = it == 2
+        if (it == 0) AiLab.types = SsdDecoder.ALL
+        if (it == 1) AiLab.types = setOf(SsdDecoder.PERSON)
+    }
+    if (custom) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (k in SsdDecoder.ALL) {
+            // 至少留一种
+            FilterChip(k in t, onClick = { (if (k in t) t - k else t + k).let { if (it.isNotEmpty()) AiLab.types = it } }, label = { Text(SsdDecoder.NAMES[k]) })
+        }
     }
 }

@@ -47,12 +47,13 @@ object G26Probe {
     /**
      * 上传 [model]（files/ 下），启动，可选送 [frame]，把前 [count] 个结果原样写到 files/ai_N.bin。
      */
-    fun infer(ctx: Context, model: String, frame: String?, src: Int?, pre: Int?, keep: Boolean, count: Int, log: (String) -> Unit) {
+    fun infer(ctx: Context, model: String, frame: String?, src: Int?, pre: Int?, keep: Boolean, count: Int, video: Boolean, screen: Boolean, shaves: Int?, log: (String) -> Unit) {
         val ai = com.wzqvip.glxsscast.ai.G26Ai.open(ctx) ?: return log("打不开 G26（或等待授权）")
         val id = 1
         fun hex(d: ByteArray?) = d?.take(24)?.joinToString("") { "%02x".format(it) } ?: "超时"
         ai.use {
-            if (src == 2) {
+            if (screen) log("开屏 ok=${ai.screen(true)}")
+            if (src == 2 || video) {
                 val c = java.util.concurrent.atomic.AtomicInteger()
                 val ok = ai.startVideo { d, o ->
                     if (c.incrementAndGet() == 30) File(ctx.filesDir, "ai_frame.yuv").writeBytes(d.copyOfRange(o, o + com.wzqvip.glxsscast.ai.G26Ai.FRAME_BYTES))
@@ -61,6 +62,7 @@ object G26Probe {
                 log("视频 ok=$ok 3 秒 ${c.get()} 帧，丢 ${ai.videoDropped}")
             }
             val body = com.wzqvip.glxsscast.ai.G26Ai.loadBody(File(ctx.filesDir, model).readBytes(), src, pre, keep)
+            if (shaves != null) body[2 + 3] = shaves.toByte()
             var t = System.nanoTime()
             fun ms() = ((System.nanoTime() - t) / 1000000).also { t = System.nanoTime() }
             log("上传 ${body.size} B ok=${ai.send(id, com.wzqvip.glxsscast.ai.G26Ai.LOAD, body)} ${ms()} ms")
@@ -73,6 +75,7 @@ object G26Probe {
                 val r = ai.await(id, com.wzqvip.glxsscast.ai.G26Ai.RESULT, 6000)
                 log("结果 $k ${r?.size} B ${hex(r)} ${ms()} ms")
                 if (r == null) break
+                if (screen) log("屏幕图 ok=${ai.screenFrame(ByteArray(com.wzqvip.glxsscast.ai.G26Ai.SCREEN_BYTES) { -128 })} ${ms()} ms")
                 if (k < 3) File(ctx.filesDir, "ai_$k.bin").writeBytes(r)
             }
             log("停止 ok=${ai.send(id, com.wzqvip.glxsscast.ai.G26Ai.STOP)} ${hex(ai.await(id, com.wzqvip.glxsscast.ai.G26Ai.STOP, 3000))}")

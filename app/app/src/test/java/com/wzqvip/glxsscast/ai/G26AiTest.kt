@@ -52,6 +52,25 @@ class G26AiTest {
     }
 
     @Test
+    fun centerInputCropsMiddleAsBgr() {
+        val f = ByteArray(G26Ai.FRAME_BYTES)
+        val n = 1280 * 720
+        f.fill(-128, n, f.size)
+        // 正中 640×360 涂红，外面全黑
+        for (y in 180 until 540) for (x in 320 until 960) {
+            f[y * 1280 + x] = 76
+            f[n + y / 2 * 640 + x / 2] = 85
+            f[n * 5 / 4 + y / 2 * 640 + x / 2] = -1
+        }
+        val b = ByteBuffer.wrap(G26Ai.centerInput(f, 300)).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(300 * 300 * 6, b.capacity())
+        for (p in listOf(0, 299, 45000, 89999)) {
+            val c = List(3) { G26Ai.half(b.getShort((p * 3 + it) * 2).toInt() and 0xFFFF) }
+            listOf(-1f, -1f, 1f).forEachIndexed { i, e -> assertEquals(e, c[i], .03f) }
+        }
+    }
+
+    @Test
     fun screenYuvTransparentAndColors() {
         val n = G26Ai.SCREEN_W * G26Ai.SCREEN_H
         val px = IntArray(n)
