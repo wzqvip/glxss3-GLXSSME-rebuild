@@ -56,7 +56,6 @@ fun AaCastSection(onStatus: (String) -> Unit) {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Android Auto 投屏（单应用 + 息屏）", style = MaterialTheme.typography.titleSmall)
         Text(
             "1) OpenHeadUnit：Resolution = 720p（480p 最接近 16:10）、Video fit = Fit with bars\n" +
                 "2) 投屏对话框选「单个应用」→ OpenHeadUnit（状态栏不会进画面）\n" +

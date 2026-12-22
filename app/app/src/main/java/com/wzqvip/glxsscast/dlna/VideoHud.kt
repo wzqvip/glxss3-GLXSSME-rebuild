@@ -27,6 +27,8 @@ data class VideoHud(val text: String, val corner: Int, val size: Int, val alphaP
         const val VOLTAGE = 8
         const val LUX = 16
         const val LEVEL = 32
+        /** 需要眼镜传感器（HID）的内容 */
+        const val SENSOR_ITEMS = LUX or LEVEL
         val ITEMS = listOf(CLOCK to "时间", REMAIN to "剩余", BATTERY to "电量", VOLTAGE to "电压", LUX to "光照", LEVEL to "水平")
         val CORNERS = listOf("右上", "左上", "右下", "左下")
         val SIZES = listOf("小", "中", "大")

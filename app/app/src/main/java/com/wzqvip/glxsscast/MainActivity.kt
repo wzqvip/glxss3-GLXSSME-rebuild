@@ -16,6 +16,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -107,6 +108,7 @@ class MainActivity : ComponentActivity() {
         private const val GLASSES_OFF = 0
         private const val GLASSES_HUD = 1
         private const val GLASSES_CAMERA = 2
+        private val TABS = listOf("投屏", "摄像头", "眼镜", "高级")
         private val FOV_LABELS = listOf("1.0×", "1.5×", "2.0×")
         /** 录像自动分段（同原厂 13 Mbps 档） */
         private const val REC_SEGMENT_MS = 30 * 60 * 1000L
@@ -123,6 +125,11 @@ class MainActivity : ComponentActivity() {
     private var castInfo by mutableStateOf("未投屏")
     private var fillMode by mutableStateOf(com.wzqvip.glxsscast.cast.CastService.MODE_CROP)
     private var showUvc by mutableStateOf(false)
+    /** 当前页：见 [TABS] */
+    private var tab by mutableStateOf(0)
+    /** usb.isOpen / CastService.running 的界面副本，每 0.5 秒刷新 */
+    private var usbOpen by mutableStateOf(false)
+    private var casting by mutableStateOf(false)
     private var busy by mutableStateOf(false)
 
     // ---- 画面方向（软件实现，不走设备 roll） ----
@@ -149,10 +156,9 @@ class MainActivity : ComponentActivity() {
     private var zoom by mutableStateOf(1f)
     private var offsetX by mutableStateOf(0f)
     private var offsetY by mutableStateOf(0f)
-    private var adjustOpen by mutableStateOf(false)
 
     // ---- 开关（持久化） ----
-    private var autoBrightness by mutableStateOf(false)
+    private var autoBrightness by mutableStateOf(true)
     private var hidOn by mutableStateOf(false)
     private var autoReconnect by mutableStateOf(true)
 
@@ -238,7 +244,7 @@ class MainActivity : ComponentActivity() {
     private var stressCancelled = false
 
     /** Compose 里 rememberUvcCamera 创建的实例，录像/压力测试需要直接拿它挂旁路 */
-    private var activeUvc: UvcCamera? = null
+    private var activeUvc by mutableStateOf<UvcCamera?>(null)
 
     /** USB 打开/重连串行化，避免自动重连循环和手动操作打架 */
     private val usbMutex = Mutex()
@@ -561,6 +567,7 @@ class MainActivity : ComponentActivity() {
         uvcAntibanding = com.wzqvip.glxsscast.uvc.Antibanding.from(prefs.uvcAntibanding)
         uvcPhotoWidth = prefs.uvcPhotoWidth
         autoBrightness = prefs.autoBrightness
+        brightness = prefs.brightness
         autoReconnect = prefs.autoReconnect
         debugIntents = prefs.debugIntents
         hidClickAction = HidAction.from(prefs.hidClickAction)
@@ -623,6 +630,7 @@ class MainActivity : ComponentActivity() {
         }
 
         startAutoReconnectLoop()
+        startLightSampler()
         // 进程里 USB 已经连着（Activity 被销毁后重新打开，CastService 让进程活着）：
         // 重连循环看到 isOpen 不会再走「连接成功」分支，这里按偏好恢复 HID/自动亮度。
         if (usb.isOpen) applyPersistedDeviceSettings()
@@ -1215,6 +1223,7 @@ class MainActivity : ComponentActivity() {
                     val c = usb.connection ?: return@withContext
                     usb.ensureHid()
                     LcdControl.setAutoBrightness(c, ab)
+                    if (!ab) LcdControl.setBrightness(c, prefs.brightness)
                 }
             } catch (t: Throwable) {
                 // 设备重枚举/拔线后 controlTransfer 会抛：旧代码会变成主线程协程崩溃（闪退）
@@ -1222,7 +1231,7 @@ class MainActivity : ComponentActivity() {
                     "CONN", "恢复自动亮度失败 %s: %s", t.javaClass.simpleName, t.message
                 )
             }
-            if (prefs.hidEnabled && hidSensor?.running != true) {
+            if ((prefs.hidEnabled || hudNeedsSensor()) && hidSensor?.running != true) {
                 try {
                     startHidSensor()
                 } catch (t: Throwable) {
@@ -1406,15 +1415,61 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 手动调亮度。自动亮度开着时固件一秒内就会改回去，所以同时转为手动 */
     private fun changeBrightness(v: Int) {
         brightness = v.coerceIn(100, 254)
         val b = brightness
+        val wasAuto = autoBrightness
+        autoBrightness = false
+        prefs.autoBrightness = false
+        prefs.brightness = b
         launchSafe {
             val ok = withContext(Dispatchers.IO) {
                 val c = usb.connection ?: return@withContext false
+                if (wasAuto) LcdControl.setAutoBrightness(c, false)
                 LcdControl.setBrightness(c, b)
             }
-            status = "亮度 = $b" + if (ok) "" else "（未连接/未 ACK）"
+            status = "亮度 = $b" + (if (wasAuto) "，已转为手动" else "") + if (ok) "" else "（未连接/未 ACK）"
+        }
+    }
+
+    private fun hudNeedsSensor() =
+        prefs.hudItems and com.wzqvip.glxsscast.dlna.VideoHud.SENSOR_ITEMS != 0
+
+    /** HUD 选了光照 / 水平：自动打开传感器 */
+    private fun onHudItems() {
+        if (hudNeedsSensor() && usb.isOpen && hidSensor?.running != true) startHidSensor()
+    }
+
+    /** 手动亮度时光感是关的：HUD 要显示光照就每 5 秒取一次 */
+    @Volatile private var sampledLux = -1
+
+    private fun startLightSampler() {
+        launchSafe {
+            var at = 0L
+            while (isActive) {
+                delay(1000)
+                val need = !autoBrightness && hidSensor?.running == true &&
+                    prefs.hudItems and com.wzqvip.glxsscast.dlna.VideoHud.LUX != 0
+                if (!need) {
+                    sampledLux = -1
+                    at = 0L
+                    continue
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (at != 0L && now - at < 5000) continue
+                at = now
+                try {
+                    withContext(Dispatchers.IO) {
+                        val c = usb.connection ?: return@withContext
+                        sampledLux = LcdControl.sampleLight(c, prefs.brightness)
+                        // 取数期间用户刚好打开了自动亮度：补开
+                        if (prefs.autoBrightness) LcdControl.setAutoBrightness(c, true)
+                    }
+                } catch (t: Throwable) {
+                    Oplog.logf("CTRL", "取光照异常 %s", t.message)
+                }
+            }
         }
     }
 
@@ -1424,8 +1479,9 @@ class MainActivity : ComponentActivity() {
         launchSafe {
             val ok = withContext(Dispatchers.IO) {
                 val c = usb.connection ?: return@withContext false
-                LcdControl.setAutoBrightness(c, on)
+                LcdControl.setAutoBrightness(c, on) && (on || LcdControl.setBrightness(c, prefs.brightness))
             }
+            if (!on) brightness = prefs.brightness
             status = "自动亮度 = " + (if (on) "开" else "关") + if (ok) "" else "（未连接/未 ACK）"
         }
     }
@@ -1643,11 +1699,11 @@ class MainActivity : ComponentActivity() {
         status = "已请求重新适配屏幕方向"
     }
 
-    private fun cycleFillMode() {
-        fillMode = (fillMode + 1) % 3
-        com.wzqvip.glxsscast.cast.CastService.fillMode = fillMode
-        prefs.fillMode = fillMode
-        status = "画面模式: " + com.wzqvip.glxsscast.cast.CastService.modeName(fillMode)
+    private fun selectFillMode(m: Int) {
+        fillMode = m
+        com.wzqvip.glxsscast.cast.CastService.fillMode = m
+        prefs.fillMode = m
+        status = "画面模式: " + com.wzqvip.glxsscast.cast.CastService.modeName(m)
     }
 
     /**
@@ -1990,18 +2046,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun cycleHidClickAction() {
-        hidClickAction = hidClickAction.next()
-        prefs.hidClickAction = hidClickAction.id
-        status = "Fn 单击 = ${hidClickAction.label}"
-    }
-
-    private fun cycleHidLongAction() {
-        hidLongAction = hidLongAction.next()
-        prefs.hidLongAction = hidLongAction.id
-        status = "Fn 长按 = ${hidLongAction.label}"
-    }
-
     private fun cycleHidMode() {
         val next = if (hidMode == HidSensor.Mode.POLL) HidSensor.Mode.INTERRUPT else HidSensor.Mode.POLL
         val wasRunning = hidSensor?.running == true
@@ -2022,7 +2066,8 @@ class MainActivity : ComponentActivity() {
     private fun applySensorReport(r: HidSensor.Report) {
         val raw = r.acc
         lastRawAcc = raw.copyOf()
-        if (zeroPending) {
+        // 刚使能的头几帧可能还是全 0，不能拿来当零点
+        if (zeroPending && raw.any { it != 0 }) {
             zeroSamples.add(raw.copyOf())
             if (zeroSamples.size >= 5) {
                 zeroRaw = IntArray(3) { axis -> medianOf(zeroSamples.map { it[axis] }) }
@@ -2063,7 +2108,9 @@ class MainActivity : ComponentActivity() {
         // 同一帧姿态喂给投屏 HUD 叠加层（息屏/后台时 HID 仍在跑 → 眼镜上的水平仪继续动）
         try {
             // 有重力就不可能三轴全 0：那是传感器没出数据，别把 0 当读数显示
-            if (rawMag > 0f) com.wzqvip.glxsscast.dlna.VideoHud.pushPose(pitch, roll, r.lux)
+            if (rawMag > 0f) com.wzqvip.glxsscast.dlna.VideoHud.pushPose(
+                pitch, roll, if (autoBrightness) r.lux else sampledLux
+            )
         } catch (t: Throwable) {
             Oplog.logf("CAST", "HUD pushPose 异常 %s", t.javaClass.simpleName)
         }
@@ -2679,1035 +2726,978 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            StatusPolling()
+            if (showUvc) CameraHost()
+            val scrolls = List(TABS.size) { rememberScrollState() }
             Scaffold(
                 topBar = { TopAppBar(title = { Text("GLXSS3 Cast 0.1.8 Dev") }) }
             ) { pad ->
-                Column(
-                    Modifier
-                        .padding(pad)
-                        .padding(16.dp)
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(status, style = MaterialTheme.typography.bodyLarge)
-                    if (statusFields.isNotEmpty()) {
-                        Text(
-                            statusFields,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-
-                    HorizontalDivider()
-                    Text("连接", style = MaterialTheme.typography.titleSmall)
+                Column(Modifier.padding(pad).fillMaxSize()) {
                     Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val dev = usb.findDevice()
-                                if (dev == null) status = "未找到眼镜（VID 0x2E09）" else connect(dev)
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("连接眼镜") }
-                        Button(
-                            onClick = {
-                                reconnectPaused = true
-                                status = "已断开（自动重连暂停；插拔或点「连接眼镜」恢复）"
-                                // 先停投屏，再在后台停 UVC/HID 并关 USB：以前这里直接在主线程
-                                // usb.close()，HID/UVC 线程不停（HID 之后再也起不来），
-                                // 而且 close 要等正在发的 1 MB 帧（最长 5 s）→ 主线程卡顿。
-                                try {
-                                    if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
-                                } catch (t: Throwable) {
-                                    Oplog.logf("CAST", "断开: stop cast 异常 %s", t.javaClass.simpleName)
-                                }
-                                cleanupUsbAsync(null, force = true)
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("断开") }
-
-
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Text("拔插自动重连", modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = autoReconnect,
-                            onCheckedChange = {
-                                autoReconnect = it
-                                prefs.autoReconnect = it
-                                status = if (it) "自动重连已开启" else "自动重连已关闭"
-                            }
-                        )
-                    }
-
-                    HorizontalDivider()
-                    Text("投屏", style = MaterialTheme.typography.titleSmall)
-                    Button(
-                        onClick = { cycleFillMode() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            "画面模式: " + com.wzqvip.glxsscast.cast.CastService.modeName(fillMode) +
-                                if (com.wzqvip.glxsscast.cast.CastService.running) "（立即生效）" else ""
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            requestCast()
-                        },
-                        enabled = usb.isOpen,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("开始投屏（整个屏幕）") }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("只询问一次", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                if (com.wzqvip.glxsscast.cast.CastService.standby) {
-                                    "授权保留中，现在没有录屏。再点投屏会直接开始"
-                                } else {
-                                    "停止投屏后保留授权，下次直接投，不用 root。App 被关掉或手机重启后要再确认一次"
-                                },
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        if (com.wzqvip.glxsscast.cast.CastService.standby) {
-                            androidx.compose.material3.TextButton(onClick = {
-                                castCommand(com.wzqvip.glxsscast.cast.CastService.ACTION_RELEASE)
-                                status = "已收回投屏授权，下次会再询问"
-                            }) { Text("收回授权") }
-                        }
-                        Switch(checked = castKeepConsent, onCheckedChange = {
-                            castKeepConsent = it
-                            prefs.castKeepConsent = it
-                            if (!it && com.wzqvip.glxsscast.cast.CastService.standby) {
-                                castCommand(com.wzqvip.glxsscast.cast.CastService.ACTION_RELEASE)
-                            }
-                        })
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("从不询问", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "开启后本 App 随时能录屏，不再弹系统确认。要 root，或在电脑上执行一次：\n" +
-                                    "adb shell appops set $packageName PROJECT_MEDIA allow",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        Switch(checked = castSkipConfirm, onCheckedChange = { setSkipConfirm(it) })
-                    }
-
-                    // 一键「AA 投屏」：适应模式 + 内容区识别 + 无缩放偏移，再拉起系统授权
-                    Button(
-                        onClick = { startAaCast() },
-                        enabled = usb.isOpen,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (com.wzqvip.glxsscast.cast.CastService.running) {
-                                "AA 投屏：切到「适应 + 内容区识别」（完整画面）"
-                            } else {
-                                "▶ AA 投屏（一键：完整 AA 画面、无裁切）"
-                            }
-                        )
-                    }
-
-                    // 视频 App 投屏：DLNA 接收端
-                    com.wzqvip.glxsscast.dlna.DlnaSection()
-
-                    // 手机投屏和视频投屏共用的 HUD
-                    com.wzqvip.glxsscast.dlna.HudSection()
-
-                    // AA / 单应用投屏：设置指导 + 息屏（黑屏+亮度0）+ 抓帧取证
-                    com.wzqvip.glxsscast.cast.AaCastSection { status = it }
-
-                    // AA 画面 → 眼镜：内容区识别（剥黑边）开关 + HUD 叠加（版式/透明度）
-                    com.wzqvip.glxsscast.cast.CastHudSection { status = it }
-
-                    // ---- 画面调整（可折叠）：实时微调位置/缩放，值持久化 ----
-                    Button(
-                        onClick = { adjustOpen = !adjustOpen },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            (if (adjustOpen) "▾ " else "▸ ") +
-                                "画面调整（缩放 %.2f×，偏移 %+.2f / %+.2f）"
-                                    .format(zoom, offsetX, offsetY)
-                        )
-                    }
-
-                    if (adjustOpen) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                "缩放 %.2f×（1.0 = 原始裁切，2.0 = 放大一倍）".format(zoom),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Slider(
-                                value = zoom,
-                                onValueChange = { applyAdjust(it, offsetX, offsetY, persist = false) },
-                                onValueChangeFinished = { applyAdjust(zoom, offsetX, offsetY) },
-                                valueRange = 1f..2f,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                "水平偏移 %+.2f（0 = 居中，向左/右微调）".format(offsetX),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Slider(
-                                value = offsetX,
-                                onValueChange = { applyAdjust(zoom, it, offsetY, persist = false) },
-                                onValueChangeFinished = { applyAdjust(zoom, offsetX, offsetY) },
-                                valueRange = -1f..1f,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                "垂直偏移 %+.2f（0 = 居中，向上/下微调）".format(offsetY),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Slider(
-                                value = offsetY,
-                                onValueChange = { applyAdjust(zoom, offsetX, it, persist = false) },
-                                onValueChangeFinished = { applyAdjust(zoom, offsetX, offsetY) },
-                                valueRange = -1f..1f,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { applyAdjust(1f, 0f, 0f) },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("重置") }
-                                Button(
-                                    onClick = { resyncOrientation() },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("重新适配方向") }
-                            }
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            stopCastService()
-                            status = "已停止投屏"
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("停止投屏") }
-
-                    HorizontalDivider()
-                    Text("LCD 控制", style = MaterialTheme.typography.titleSmall)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { readStatusFields() },
-                            enabled = usb.isOpen && !busy,
-                            modifier = Modifier.weight(1f)
-                        ) { Text("读取状态") }
-
-
-                        Button(
-                            onClick = { readProductInfo() },
-                            enabled = usb.isOpen && !busy,
-                            modifier = Modifier.weight(1f)
-                        ) { Text("读产品信息") }
-                    }
-
-                    Button(
-                        onClick = { openScreen() },
-                        enabled = usb.isOpen,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("开屏（switch=1 + 显示模式 2）") }
-
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { changeBrightness(brightness - 20) },
-                            enabled = usb.isOpen,
-                            modifier = Modifier.weight(1f)
-                        ) { Text("亮度 −") }
-                        Button(
-                            onClick = { changeBrightness(brightness + 20) },
-                            enabled = usb.isOpen,
-                            modifier = Modifier.weight(1f)
-                        ) { Text("亮度 +") }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Text("自动亮度", modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = autoBrightness,
-                            onCheckedChange = { setAutoBrightnessByUser(it) }
-                        )
-                    }
-
-                    Button(
-                        onClick = { readFirmwareVersion() },
-                        enabled = usb.isOpen && !busy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("读取真实固件版本") }
-
-                    HorizontalDivider()
-                    Text("摄像头（拍照 / 录像）", style = MaterialTheme.typography.titleSmall)
-                    Button(
-                        onClick = {
-                            showUvc = !showUvc
-                            if (!showUvc) {
-                                uvcOptions = emptyList()
-                                uvcSelected = null
-                                uvcErr = ""
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (showUvc) "收起摄像头" else "打开摄像头") }
-
-                    if (showUvc) {
-                        val cam = com.wzqvip.glxsscast.uvc.rememberUvcCamera()
-                        // 录像 / 压力测试要直接挂到这台相机上（预览监听器不受影响）
-                        DisposableEffect(cam) {
-                            activeUvc = cam
-                            com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = cam
-                            cam.onDisplayModeReset = { restoreDisplayMode() }
-                            onDispose {
-                                if (com.wzqvip.glxsscast.diag.ExpHarness.uiCamera === cam) {
-                                    com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = null
-                                }
-                                // 摄像头没了还在录 = 后面全是空帧：顺手停掉并存到相册
-                                if (recorder.isRecording && recorder.source == RecordSource.UVC) {
-                                    runCatching { stopRecording() }
-                                }
-                                if (uvcGlasses != GLASSES_OFF) runCatching { setUvcGlasses(cam, GLASSES_OFF) }
-                                if (activeUvc === cam) activeUvc = null
-                            }
-                        }
-                        // 打开即出画面（以前要再点一次「枚举/启动」）
-                        androidx.compose.runtime.LaunchedEffect(cam) {
-                            if (usb.isOpen && !cam.isRunning) startUvc(cam)
-                        }
-                        Column(Modifier.fillMaxWidth().padding(4.dp)) {
-                            com.wzqvip.glxsscast.uvc.UvcPreview(
-                                cam,
-                                Modifier.fillMaxWidth().height(300.dp),
-                                flip180 = uvcFlip180,
-                                onError = { msg: String -> uvcErr = msg }
-                            )
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "预览翻转 180°（仅 UVC 预览，独立开关）",
-                                    modifier = Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                Switch(
-                                    checked = uvcFlip180,
-                                    onCheckedChange = {
-                                        uvcFlip180 = it
-                                        prefs.uvcFlip180 = it
-                                        status = if (it) "UVC 预览已翻转 180°" else "UVC 预览恢复正常方向"
-                                    }
-                                )
-                            }
-                            if (uvcErr.isNotEmpty()) {
-                                Text(
-                                    "⚠ " + uvcErr,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-
-                            val recUvc = recorder.isRecording && recorder.source == RecordSource.UVC
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { takePhoto() },
-                                    enabled = !takingPhoto,
-                                    modifier = Modifier.weight(1f)
-                                ) { Text(if (takingPhoto) "拍照中…" else "拍照") }
-                                Button(
-                                    onClick = {
-                                        if (recUvc) {
-                                            stopRecording()
-                                        } else if (recorder.isRecording) {
-                                            status = "正在录投屏画面，先在「录像」里停止"
-                                        } else if (!cam.isRunning) {
-                                            status = "摄像头还没出画面，稍等或点「重新启动」"
-                                        } else {
-                                            startRecording(RecordSource.UVC)
-                                        }
-                                    },
-                                    colors = if (recUvc) {
-                                        androidx.compose.material3.ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.error
-                                        )
-                                    } else {
-                                        androidx.compose.material3.ButtonDefaults.buttonColors()
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text(if (recUvc) "■ 停止录像" else "● 录像") }
-                            }
-                            if (recUvc) {
-                                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                    Box(
-                                        Modifier
-                                            .background(Color.Red, CircleShape)
-                                            .size(10.dp)
-                                    )
-                                    androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
-                                    Text(
-                                        recInfo,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
-                                if (recorder.audioNote.isNotEmpty()) {
-                                    Text(
-                                        "声音：" + recorder.audioNote,
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            }
-                            if (lastMedia.isNotEmpty()) {
-                                Text(
-                                    "最近保存：$lastMedia",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                            Text(
-                                "照片存到相册 Pictures/GLXSS3，录像存到 Movies/GLXSS3（带眼镜麦克风声音）；" +
-                                    "录像中拍照存的是当前画面尺寸。Fn 键可以绑定「拍照」「录像」「切视场」。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            com.wzqvip.glxsscast.uvc.ChoiceRow(
-                                "眼镜显示", listOf("关", "取景 HUD", "摄像头画面"), uvcGlasses
-                            ) { setUvcGlasses(cam, it) }
-                            if (flip180 && uvcGlasses != GLASSES_OFF) {
-                                Text(
-                                    "已开 180° 翻转：眼镜内直显翻不了，摄像头画面改由手机中转（会慢一些），取景 HUD 只有信息。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            // FOV 三档（原厂 setFov：1280×720 / 1920×1080 下按"请求帧率"切视场）
-                            val (fw, fh) = cam.currentSize()
-                            val fovOk = fovSupported(fw, fh)
-                            com.wzqvip.glxsscast.uvc.ChoiceRow(
-                                "视场", FOV_LABELS, if (fovOk) uvcFov else -1,
-                                enabled = fovOk && cam.isRunning && !takingPhoto
-                            ) { changeFov(it) }
-                            if (!fovOk) {
-                                Text(
-                                    "视场切换只在 1280×720 / 1920×1080 档位可用（原厂同样限制）",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            val photoOpts = listOf(3264 to "800 万", 4128 to "1300 万", 0 to "预览尺寸")
-                            com.wzqvip.glxsscast.uvc.ChoiceRow(
-                                "照片", photoOpts.map { it.second },
-                                photoOpts.indexOfFirst { it.first == uvcPhotoWidth }
-                            ) {
-                                uvcPhotoWidth = photoOpts[it].first
-                                prefs.uvcPhotoWidth = uvcPhotoWidth
-                            }
-                            val aes = com.wzqvip.glxsscast.uvc.AeMode.entries
-                            com.wzqvip.glxsscast.uvc.ChoiceRow("测光", aes.map { it.label }, uvcAe.ordinal) {
-                                uvcAe = aes[it]
-                                applyCameraControls()
-                            }
-                            val abs = com.wzqvip.glxsscast.uvc.Antibanding.entries
-                            com.wzqvip.glxsscast.uvc.ChoiceRow("防频闪", abs.map { it.label }, uvcAntibanding.ordinal) {
-                                uvcAntibanding = abs[it]
-                                applyCameraControls()
-                            }
-                            OutlinedButton(
-                                onClick = { startUvc(cam) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("重新启动摄像头") }
-
-                            OutlinedButton(
-                                onClick = { resetGlasses(cam) },
-                                enabled = usb.isOpen && !takingPhoto,
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("复位眼镜（摄像头卡死时用，约 5 秒，不用拔线）") }
-
-                            // ---- 分辨率/格式下拉（来自设备描述符） ----
-                            val selLabel = uvcSelected?.label
-                                ?: if (uvcOptions.isEmpty()) "格式/分辨率：未枚举" else "格式/分辨率：自动"
-                            Box {
-                                OutlinedButton(
-                                    onClick = { uvcMenuOpen = true },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text(selLabel) }
-                                DropdownMenu(
-                                    expanded = uvcMenuOpen,
-                                    onDismissRequest = { uvcMenuOpen = false }
-                                ) {
-                                    if (uvcOptions.isEmpty()) {
-                                        DropdownMenuItem(
-                                            text = { Text("摄像头启动后才有档位（点「重新启动摄像头」）") },
-                                            onClick = { uvcMenuOpen = false },
-                                            enabled = false
-                                        )
-                                    }
-                                    uvcOptions.forEach { opt ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    opt.label +
-                                                        if (opt == uvcSelected) "  ✓" else ""
-                                                )
-                                            },
-                                            onClick = { selectUvc(cam, opt) }
-                                        )
-                                    }
-                                }
-                            }
-
-                            Button(
-                                onClick = {
-                                    val dir = java.io.File(
-                                        getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES), "uvc"
-                                    )
-                                    val f = java.io.File(
-                                        dir,
-                                        "uvc_raw_%d.bin".format(System.currentTimeMillis())
-                                    )
-                                    status = if (cam.startRawDump(f, 30))
-                                        "正在抓 30 个 URB → " + f.absolutePath
-                                    else "抓包失败（摄像头未出流）"
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("抓原始 UVC 字节（诊断）") }
-                            Button(
-                                onClick = {
-                                    try { cam.stop(); cam.close() } catch (_: Exception) {}
-                                    showUvc = false
-                                    uvcOptions = emptyList()
-                                    uvcSelected = null
-                                    status = "摄像头已关闭"
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("关闭摄像头") }
-                        }
-                    }
-
-                    Text(castInfo, style = MaterialTheme.typography.bodyMedium)
-
-                    androidx.compose.runtime.LaunchedEffect(Unit) {
-                        while (true) {
-                            try {
-                                castInfo = if (com.wzqvip.glxsscast.cast.CastService.running) {
-                                    "投屏中: %.1f fps · 抓取 %s · 累计 %d 帧".format(
-                                        com.wzqvip.glxsscast.cast.CastService.fps,
-                                        com.wzqvip.glxsscast.cast.CastService.captureDesc.ifEmpty { "?" },
-                                        com.wzqvip.glxsscast.cast.CastService.frames
-                                    )
-                                } else {
-                                    "未投屏"
-                                }
-                                hidOn = hidSensor?.running == true
-                                updateCrashInfo()
-                                // 通知栏「画面模式」改了服务侧模式后，回 App 时同步显示
-                                val svcMode = com.wzqvip.glxsscast.cast.CastService.fillMode
-                                if (svcMode != fillMode) fillMode = svcMode
-                            } catch (t: Throwable) {
-                                Oplog.logf(
-                                    "CAST", "UI 状态轮询异常 %s: %s",
-                                    t.javaClass.simpleName, t.message
-                                )
-                            }
-                            delay(500)
-                        }
-                    }
-
-                    androidx.compose.runtime.LaunchedEffect(Unit) {
-                        while (true) {
-                            try {
-                                recInfo = recordStatusLine()
-                                volume = AudioEnh.volume(this@MainActivity)
-                            } catch (t: Throwable) {
-                                Oplog.logf(
-                                    "CAST", "录像/音量轮询异常 %s: %s",
-                                    t.javaClass.simpleName, t.message
-                                )
-                            }
-                            delay(300)
-                        }
-                    }
-
-                    HorizontalDivider()
-                    Text("测试图（会先停止投屏）", style = MaterialTheme.typography.titleSmall)
-                    Button(
-                        onClick = { sendAsync(LcdProtocol.bars()) },
-                        enabled = usb.isOpen && !busy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("发送测试色条") }
-
-                    Button(
-                        onClick = { sendAsync(LcdProtocol.solid(0x18, 0x88, 0xFF)) },
-                        enabled = usb.isOpen && !busy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("发送纯色 (蓝)") }
-
-                    Button(
-                        onClick = { sendAsync(LcdProtocol.solid(0, 0, 0)) },
-                        enabled = usb.isOpen && !busy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("发送黑屏") }
-
-                    HorizontalDivider()
-                    Text("外设 · HID 传感器 / Fn 按键（28B 报告）", style = MaterialTheme.typography.titleSmall)
-                    Button(
-                        onClick = { if (hidOn) stopHidSensor() else startHidSensor() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (hidOn)
-                                "停止 HID（已读 ${hidSensor?.pollCount ?: 0} 次 / 失败 ${hidSensor?.failCount ?: 0}）"
-                            else "启动 HID 传感器（0xA1/0x16 · 300ms）"
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { cycleHidMode() },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("读法: ${hidMode.label}") }
-                        OutlinedButton(
-                            onClick = { cycleHidClickAction() },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("单击: ${hidClickAction.label}") }
-                    }
-                    OutlinedButton(
-                        onClick = { cycleHidLongAction() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("长按: ${hidLongAction.label}") }
-                    OutlinedButton(
-                        onClick = {
-                            launchSafe {
-                                val ok = withContext(Dispatchers.IO) {
-                                    val c = usb.connection ?: return@withContext false
-                                    // 0x10 光感 / 0x11 罗盘 / 0x12 加速度 / 0x14 陀螺
-                                    LcdControl.enableSensors(c)
-                                }
-                                status = if (ok) "传感器已使能（0x10/0x11/0x12/0x14）"
-                                else "传感器使能失败（未连接/未 ACK）"
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("使能传感器（让 acc / gyro 非零）") }
-
-                    HorizontalDivider()
-                    Text("传感器量程 / 姿态可视化（演示）", style = MaterialTheme.typography.titleSmall)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(Modifier.weight(1f)) {
-                            OutlinedButton(
-                                onClick = { accFsrMenu = true },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("acc ±${HidSensor.ACC_FSR_G[accFsr]}g") }
-                            DropdownMenu(
-                                expanded = accFsrMenu,
-                                onDismissRequest = { accFsrMenu = false }
-                            ) {
-                                HidSensor.ACC_FSR_G.forEachIndexed { i, g ->
-                                    DropdownMenuItem(
-                                        text = { Text("±${g}g" + if (i == accFsr) " ✓" else "") },
-                                        onClick = { selectAccFsr(i); accFsrMenu = false }
-                                    )
-                                }
-                            }
-                        }
-                        Box(Modifier.weight(1f)) {
-                            OutlinedButton(
-                                onClick = { gyroFsrMenu = true },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("gyro ±${HidSensor.GYRO_FSR_DPS[gyroFsr]}°/s") }
-                            DropdownMenu(
-                                expanded = gyroFsrMenu,
-                                onDismissRequest = { gyroFsrMenu = false }
-                            ) {
-                                HidSensor.GYRO_FSR_DPS.forEachIndexed { i, d ->
-                                    DropdownMenuItem(
-                                        text = { Text("±${d}°/s" + if (i == gyroFsr) " ✓" else "") },
-                                        onClick = { selectGyroFsr(i); gyroFsrMenu = false }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Text(
-                        hwFsrLine,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { estimateAccRange() },
-                            enabled = !fsrEstimating,
-                            modifier = Modifier.weight(1f)
-                        ) { Text(if (fsrEstimating) "采样中…" else "自动估计量程") }
-                        OutlinedButton(
-                            onClick = { calibrateLevel() },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("水平校准") }
-                    }
-                    Text(
-                        fsrEstimate,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        LevelBubble(
-                            attitude,
-                            HidSensor.GYRO_FSR_DPS[gyroFsr],
-                            Modifier.size(168.dp)
-                        )
-                        Column(
-                            Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                String.format(
-                                    Locale.US, "pitch = %.1f°  roll = %.1f°",
-                                    attitude.pitch, attitude.roll
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                String.format(
-                                    Locale.US, "|acc| = %.2f g  (raw %.0f)",
-                                    attitude.accMagG, attitude.accRawMag
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                String.format(
-                                    Locale.US, "acc = (%.2f, %.2f, %.2f) g",
-                                    attitude.acc.x, attitude.acc.y, attitude.acc.z
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                String.format(
-                                    Locale.US, "gyro = (%.0f, %.0f, %.0f) °/s",
-                                    attitude.gyro.x, attitude.gyro.y, attitude.gyro.z
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                "acc/角度已减水平零点（打开页面/点校准归零）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Text(
-                        hidInfo,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    if (hidHex.isNotEmpty()) {
-                        Text(
-                            "raw: $hidHex",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            launchSafe {
-                                val r = withContext(Dispatchers.IO) { Peripherals.micRms() }
-                                status = if (r < 0) "麦克风不可用" else "麦克风 RMS = " + r
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("麦克风电平测试") }
-
-                    Button(
-                        onClick = {
-                            launchSafe {
-                                val ok = withContext(Dispatchers.IO) {
-                                    Peripherals.playTone(440.0, 1.0)
-                                }
-                                status = if (ok) "已播放 440Hz（应走眼镜扬声器）" else "播放失败"
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("播放测试音（眼镜扬声器）") }
-
-                    HorizontalDivider()
-                    Text("录像（H.264 → MP4）", style = MaterialTheme.typography.titleSmall)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { recSource = RecordSource.CAST },
-                            enabled = !recorder.isRecording,
-                            modifier = Modifier.weight(1f)
-                        ) { Text((if (recSource == RecordSource.CAST) "✓ " else "") + "投屏画面") }
-                        OutlinedButton(
-                            onClick = {
-                                recSource = RecordSource.UVC
-                                if (activeUvc?.isRunning != true) {
-                                    status = "UVC 未出流：先「打开摄像头」；录像会开始但可能没有帧"
-                                }
-                            },
-                            enabled = !recorder.isRecording,
-                            modifier = Modifier.weight(1f)
-                        ) { Text((if (recSource == RecordSource.UVC) "✓ " else "") + "UVC 画面") }
-                    }
-                    Button(
-                        onClick = { if (recorder.isRecording) stopRecording() else startRecording() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(if (recorder.isRecording) "停止录像" else "开始录像")
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        if (recorder.isRecording) {
-                            Box(
-                                Modifier
-                                    .background(Color.Red, CircleShape)
-                                    .size(10.dp)
-                            )
-                            androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
-                        }
-                        Text(
-                            recInfo,
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                    if (recPath.isNotEmpty()) {
-                        Text(
-                            recPath,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-
-                    HorizontalDivider()
-                    Text("音频增强", style = MaterialTheme.typography.titleSmall)
-                    Button(
-                        onClick = { refreshAudioDevices() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("刷新输入设备（USB 麦克风优先）") }
-                    if (micDevices.isNotEmpty()) {
-                        Text(
-                            micDevices.joinToString("\n"),
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    } else {
-                        Text(
-                            "未发现输入设备（或 RECORD_AUDIO 未授权）",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                     ) {
-                        Button(
-                            onClick = { volume = AudioEnh.stepVolume(this@MainActivity, -1) },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("音量 −") }
-                        Text(volume.line(), modifier = Modifier.weight(1f))
-                        Button(
-                            onClick = { volume = AudioEnh.stepVolume(this@MainActivity, +1) },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("音量 +") }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { runAudioProbe() },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("实测 1s（采样率/RMS）") }
-                        Button(
-                            onClick = { runDuplexTest() },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("双向通话 2s") }
-                    }
-                    Text(
-                        audioInfo,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-
-                    HorizontalDivider()
-                    Text(
-                        "三重并发压力测试（投屏 + UVC + 录像 30s）",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Button(
-                        onClick = { startStress() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (stressRunning) "中止压力测试" else "开始压力测试（30 秒）") }
-                    if (stressInfo.isNotEmpty()) {
-                        Text(
-                            stressInfo,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
+                        Box(
+                            Modifier.size(10.dp)
+                                .background(if (usbOpen) Color(0xFF2E9E5B) else Color(0xFF9E9E9E), CircleShape)
                         )
+                        Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 4)
+                        if (!usbOpen) Button(onClick = { connectByUser() }) { Text("连接") }
                     }
-
-                    HorizontalDivider()
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "允许 adb 调试命令（am start --es cmd …）",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = debugIntents,
-                            onCheckedChange = {
-                                debugIntents = it
-                                prefs.debugIntents = it
-                                status = if (it) {
-                                    "已允许外部调试命令（其它 App 也能触发，用完请关掉）"
-                                } else {
-                                    "已关闭外部调试命令"
-                                }
-                            }
-                        )
-                    }
-
-                    HorizontalDivider()
-                    Text("崩溃现场 / 操作日志", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        crashInfo,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { openCrashSnapshot() },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("查看 crash_last.txt") }
-                        Button(
-                            onClick = {
-                                Oplog.dumpCrash("manual")
-                                updateCrashInfo()
-                                status = "已写入 crash_last.txt（最后 200 条）"
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("立即 dump") }
-                    }
-
-                    HorizontalDivider()
-                    Text("固件", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        firmwareInfo,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Button(
-                        onClick = { loadFirmwareManually() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("加载固件（引导模式 03E7:2150）") }
-                    OutlinedButton(
-                        onClick = { rebuildFirmwareCache() },
-                        enabled = !firmwareBusy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("重新解包内置固件（sha256 校验）") }
-
-                    Text(
-                        "固件卡死（UVC 无帧 / 投屏和色条都没画面，但 USB 还能查状态）时：\n" +
-                            "① 先点摄像头卡片里的「复位眼镜」；没反应再拔插眼镜 USB → 设备会以 03E7:2150 出现；\n" +
-                            "② App 会自动灌内置固件（约 2 秒），等它重新枚举成 2E09:0030；\n" +
-                            "③ 再点「连接眼镜」，然后开摄像头 / 发色条。\n" +
-                            "固件随 APK 分发、首次启动解包到应用私有目录，不需要 adb push。\n" +
-                            "仓库与原理/证据: https://github.com/wzqvip/glxss3-GLXSSME-rebuild\n开发者 bilibili: 塔可Tacoin",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    Text(
-                        "协议：16B 头 + 640×400 RGBA8888\n" +
-                            "投屏通知栏可直接「停止投屏」「画面模式」，不用回 App。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    HorizontalDivider()
-                    Text("显示方向（软件）", style = MaterialTheme.typography.titleSmall)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("画面翻转 180°（软件）")
-                            Text(
-                                if (flip180) "当前：已翻转（投屏 + 测试图）" else "当前：正常（0°）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (flip180) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
+                    androidx.compose.material3.TabRow(selectedTabIndex = tab) {
+                        TABS.forEachIndexed { i, name ->
+                            androidx.compose.material3.Tab(
+                                selected = tab == i, onClick = { tab = i }, text = { Text(name) }
                             )
                         }
-                        Switch(checked = flip180, onCheckedChange = { applyFlip180(it) })
                     }
-                    Text(
-                        "实时生效，不需要重启投屏；测试色条同步翻转。\n" +
-                            "设备 roll（0x04 byte6..7）只作诊断，不再用它翻转画面。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(scrolls[tab]).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        when (tab) {
+                            0 -> CastTab()
+                            1 -> CameraTab()
+                            2 -> GlassesTab()
+                            else -> AdvancedTab()
+                        }
+                    }
                 }
             }
         }
     }
+
+    private fun connectByUser() {
+        val dev = usb.findDevice()
+        if (dev == null) status = "未找到眼镜（VID 0x2E09）" else connect(dev)
+    }
+
+    /** 点标题展开 / 收起的一组设置，默认收起 */
+    @Composable
+    private fun Fold(title: String, content: @Composable () -> Unit) {
+        var open by androidx.compose.runtime.saveable.rememberSaveable(title) { mutableStateOf(false) }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                (if (open) "▾ " else "▸ ") + title,
+                Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 8.dp),
+                style = MaterialTheme.typography.titleSmall
+            )
+            if (open) content()
+        }
+    }
+
+    @Composable
+    private fun Note(text: String) = Text(
+        text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+
+    /** 与当前在哪一页无关的状态轮询 */
+    @Composable
+    private fun StatusPolling() {
+        androidx.compose.runtime.LaunchedEffect(Unit) {
+            while (true) {
+                try {
+                    castInfo = if (com.wzqvip.glxsscast.cast.CastService.running) {
+                        "投屏中: %.1f fps · 抓取 %s · 累计 %d 帧".format(
+                            com.wzqvip.glxsscast.cast.CastService.fps,
+                            com.wzqvip.glxsscast.cast.CastService.captureDesc.ifEmpty { "?" },
+                            com.wzqvip.glxsscast.cast.CastService.frames
+                        )
+                    } else {
+                        "未投屏"
+                    }
+                    usbOpen = usb.isOpen
+                    casting = com.wzqvip.glxsscast.cast.CastService.running
+                    hidOn = hidSensor?.running == true
+                    updateCrashInfo()
+                // 通知栏「画面模式」改了服务侧模式后，回 App 时同步显示
+                    val svcMode = com.wzqvip.glxsscast.cast.CastService.fillMode
+                    if (svcMode != fillMode) fillMode = svcMode
+                } catch (t: Throwable) {
+                    Oplog.logf(
+                        "CAST", "UI 状态轮询异常 %s: %s",
+                        t.javaClass.simpleName, t.message
+                    )
+                }
+                delay(500)
+            }
+        }
+
+        androidx.compose.runtime.LaunchedEffect(Unit) {
+            while (true) {
+                try {
+                    recInfo = recordStatusLine()
+                    volume = AudioEnh.volume(this@MainActivity)
+                } catch (t: Throwable) {
+                    Oplog.logf(
+                        "CAST", "录像/音量轮询异常 %s: %s",
+                        t.javaClass.simpleName, t.message
+                    )
+                }
+                delay(300)
+            }
+        }
+    }
+
+    /** 摄像头本体放在页面外面：切到别的页时继续取流、录像、往眼镜上显示 */
+    @Composable
+    private fun CameraHost() {
+        val cam = com.wzqvip.glxsscast.uvc.rememberUvcCamera()
+    // 录像 / 压力测试要直接挂到这台相机上（预览监听器不受影响）
+        DisposableEffect(cam) {
+            activeUvc = cam
+            com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = cam
+            cam.onDisplayModeReset = { restoreDisplayMode() }
+            onDispose {
+                if (com.wzqvip.glxsscast.diag.ExpHarness.uiCamera === cam) {
+                    com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = null
+                }
+            // 摄像头没了还在录 = 后面全是空帧：顺手停掉并存到相册
+                if (recorder.isRecording && recorder.source == RecordSource.UVC) {
+                    runCatching { stopRecording() }
+                }
+                if (uvcGlasses != GLASSES_OFF) runCatching { setUvcGlasses(cam, GLASSES_OFF) }
+                if (activeUvc === cam) activeUvc = null
+            }
+        }
+    // 打开即出画面（以前要再点一次「枚举/启动」）
+        androidx.compose.runtime.LaunchedEffect(cam) {
+            if (usb.isOpen && !cam.isRunning) startUvc(cam)
+        }
+    }
+
+    // ---------------- 投屏 ----------------
+
+    @Composable
+    private fun CastTab() {
+        Button(
+            onClick = {
+                if (casting) {
+                    stopCastService()
+                    status = "已停止投屏"
+                } else {
+                    requestCast()
+                }
+            },
+            enabled = usbOpen || casting,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(if (casting) "停止投屏" else "开始投屏（整个屏幕）") }
+        if (casting) {
+            Note(castInfo)
+            val rec = recorder.isRecording && recorder.source == RecordSource.CAST
+            OutlinedButton(
+                onClick = {
+                    when {
+                        rec -> stopRecording()
+                        recorder.isRecording -> status = "正在录摄像头，先在「摄像头」页停止"
+                        else -> startRecording(RecordSource.CAST)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (rec) "■ 停止录像 · $recInfo" else "● 录下投屏画面") }
+        }
+        com.wzqvip.glxsscast.uvc.ChoiceRow("画面", listOf("适应", "裁剪", "拉伸"), fillMode) { selectFillMode(it) }
+        Fold("微调缩放和位置") {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "缩放 %.2f×（1.0 = 原始裁切，2.0 = 放大一倍）".format(zoom),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Slider(
+                    value = zoom,
+                    onValueChange = { applyAdjust(it, offsetX, offsetY, persist = false) },
+                    onValueChangeFinished = { applyAdjust(zoom, offsetX, offsetY) },
+                    valueRange = 1f..2f,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "水平偏移 %+.2f（0 = 居中，向左/右微调）".format(offsetX),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Slider(
+                    value = offsetX,
+                    onValueChange = { applyAdjust(zoom, it, offsetY, persist = false) },
+                    onValueChangeFinished = { applyAdjust(zoom, offsetX, offsetY) },
+                    valueRange = -1f..1f,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "垂直偏移 %+.2f（0 = 居中，向上/下微调）".format(offsetY),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Slider(
+                    value = offsetY,
+                    onValueChange = { applyAdjust(zoom, offsetX, it, persist = false) },
+                    onValueChangeFinished = { applyAdjust(zoom, offsetX, offsetY) },
+                    valueRange = -1f..1f,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { applyAdjust(1f, 0f, 0f) },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("重置") }
+                    Button(
+                        onClick = { resyncOrientation() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("重新适配方向") }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("只询问一次", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (com.wzqvip.glxsscast.cast.CastService.standby) {
+                        "授权保留中，现在没有录屏。再点投屏会直接开始"
+                    } else {
+                        "停止投屏后保留授权，下次直接投，不用 root。App 被关掉或手机重启后要再确认一次"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            if (com.wzqvip.glxsscast.cast.CastService.standby) {
+                androidx.compose.material3.TextButton(onClick = {
+                    castCommand(com.wzqvip.glxsscast.cast.CastService.ACTION_RELEASE)
+                    status = "已收回投屏授权，下次会再询问"
+                }) { Text("收回授权") }
+            }
+            Switch(checked = castKeepConsent, onCheckedChange = {
+                castKeepConsent = it
+                prefs.castKeepConsent = it
+                if (!it && com.wzqvip.glxsscast.cast.CastService.standby) {
+                    castCommand(com.wzqvip.glxsscast.cast.CastService.ACTION_RELEASE)
+                }
+            })
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("从不询问", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "开启后本 App 随时能录屏，不再弹系统确认。要 root，或在电脑上执行一次：\n" +
+                        "adb shell appops set $packageName PROJECT_MEDIA allow",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Switch(checked = castSkipConfirm, onCheckedChange = { setSkipConfirm(it) })
+        }
+        HorizontalDivider()
+        com.wzqvip.glxsscast.dlna.DlnaSection()
+
+        HorizontalDivider()
+        com.wzqvip.glxsscast.dlna.HudSection { onHudItems() }
+
+        HorizontalDivider()
+        Fold("Android Auto 投屏") {
+        // 一键「AA 投屏」：适应模式 + 内容区识别 + 无缩放偏移，再拉起系统授权
+            Button(
+                onClick = { startAaCast() },
+                enabled = usbOpen,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (com.wzqvip.glxsscast.cast.CastService.running) {
+                        "AA 投屏：切到「适应 + 内容区识别」（完整画面）"
+                    } else {
+                        "▶ AA 投屏（一键：完整 AA 画面、无裁切）"
+                    }
+                )
+            }
+            com.wzqvip.glxsscast.cast.AaCastSection { status = it }
+            com.wzqvip.glxsscast.cast.CastHudSection { status = it }
+        }
+    }
+
+    // ---------------- 摄像头 ----------------
+
+    @Composable
+    private fun CameraTab() {
+        val cam = activeUvc
+        if (!showUvc || cam == null) {
+            Button(
+                onClick = { showUvc = true },
+                enabled = usbOpen && !showUvc,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("打开摄像头") }
+            Note("拍照、录像、在眼镜上取景。打开后切到别的页也会继续工作。")
+            return
+        }
+        com.wzqvip.glxsscast.uvc.UvcPreview(
+            cam,
+            Modifier.fillMaxWidth().height(300.dp),
+            flip180 = uvcFlip180,
+            onError = { msg: String -> uvcErr = msg }
+        )
+        if (uvcErr.isNotEmpty()) {
+            Text(
+                "⚠ " + uvcErr,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+
+        val recUvc = recorder.isRecording && recorder.source == RecordSource.UVC
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { takePhoto() },
+                enabled = !takingPhoto,
+                modifier = Modifier.weight(1f)
+            ) { Text(if (takingPhoto) "拍照中…" else "拍照") }
+            Button(
+                onClick = {
+                    if (recUvc) {
+                        stopRecording()
+                    } else if (recorder.isRecording) {
+                        status = "正在录投屏画面，先在「投屏」页停止"
+                    } else if (!cam.isRunning) {
+                        status = "摄像头还没出画面，稍等或点「重新启动」"
+                    } else {
+                        startRecording(RecordSource.UVC)
+                    }
+                },
+                colors = if (recUvc) {
+                    androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    )
+                } else {
+                    androidx.compose.material3.ButtonDefaults.buttonColors()
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text(if (recUvc) "■ 停止录像" else "● 录像") }
+        }
+        if (recUvc) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .background(Color.Red, CircleShape)
+                        .size(10.dp)
+                )
+                androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
+                Text(
+                    recInfo,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (recorder.audioNote.isNotEmpty()) {
+                Text(
+                    "声音：" + recorder.audioNote,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+        if (lastMedia.isNotEmpty()) {
+            Text(
+                "最近保存：$lastMedia",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        Text(
+            "照片存到相册 Pictures/GLXSS3，录像存到 Movies/GLXSS3（带眼镜麦克风声音）；" +
+                "录像中拍照存的是当前画面尺寸。Fn 键可以绑定「拍照」「录像」「切视场」。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        com.wzqvip.glxsscast.uvc.ChoiceRow(
+            "眼镜显示", listOf("关", "取景 HUD", "摄像头画面"), uvcGlasses
+        ) { setUvcGlasses(cam, it) }
+        if (flip180 && uvcGlasses != GLASSES_OFF) {
+            Text(
+                "已开 180° 翻转：眼镜内直显翻不了，摄像头画面改由手机中转（会慢一些），取景 HUD 只有信息。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    // FOV 三档（原厂 setFov：1280×720 / 1920×1080 下按"请求帧率"切视场）
+        val (fw, fh) = cam.currentSize()
+        val fovOk = fovSupported(fw, fh)
+        com.wzqvip.glxsscast.uvc.ChoiceRow(
+            "视场", FOV_LABELS, if (fovOk) uvcFov else -1,
+            enabled = fovOk && cam.isRunning && !takingPhoto
+        ) { changeFov(it) }
+        if (!fovOk) {
+            Text(
+                "视场切换只在 1280×720 / 1920×1080 档位可用（原厂同样限制）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        val photoOpts = listOf(3264 to "800 万", 4128 to "1300 万", 0 to "预览尺寸")
+        com.wzqvip.glxsscast.uvc.ChoiceRow(
+            "照片", photoOpts.map { it.second },
+            photoOpts.indexOfFirst { it.first == uvcPhotoWidth }
+        ) {
+            uvcPhotoWidth = photoOpts[it].first
+            prefs.uvcPhotoWidth = uvcPhotoWidth
+        }
+    // ---- 分辨率/格式下拉（来自设备描述符） ----
+        val selLabel = uvcSelected?.label
+            ?: if (uvcOptions.isEmpty()) "格式/分辨率：未枚举" else "格式/分辨率：自动"
+        Box {
+            OutlinedButton(
+                onClick = { uvcMenuOpen = true },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(selLabel) }
+            DropdownMenu(
+                expanded = uvcMenuOpen,
+                onDismissRequest = { uvcMenuOpen = false }
+            ) {
+                if (uvcOptions.isEmpty()) {
+                    DropdownMenuItem(
+                        text = { Text("摄像头启动后才有档位（点「重新启动摄像头」）") },
+                        onClick = { uvcMenuOpen = false },
+                        enabled = false
+                    )
+                }
+                uvcOptions.forEach { opt ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                opt.label +
+                                    if (opt == uvcSelected) "  ✓" else ""
+                            )
+                        },
+                        onClick = { selectUvc(cam, opt) }
+                    )
+                }
+            }
+        }
+        Fold("更多摄像头设置") {
+            val aes = com.wzqvip.glxsscast.uvc.AeMode.entries
+            com.wzqvip.glxsscast.uvc.ChoiceRow("测光", aes.map { it.label }, uvcAe.ordinal) {
+                uvcAe = aes[it]
+                applyCameraControls()
+            }
+            val abs = com.wzqvip.glxsscast.uvc.Antibanding.entries
+            com.wzqvip.glxsscast.uvc.ChoiceRow("防频闪", abs.map { it.label }, uvcAntibanding.ordinal) {
+                uvcAntibanding = abs[it]
+                applyCameraControls()
+            }
+            OutlinedButton(
+                onClick = { startUvc(cam) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("重新启动摄像头") }
+
+            OutlinedButton(
+                onClick = { resetGlasses(cam) },
+                enabled = usbOpen && !takingPhoto,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("复位眼镜（摄像头卡死时用，约 5 秒，不用拔线）") }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                Text(
+                    "预览翻转 180°（仅 UVC 预览，独立开关）",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Switch(
+                    checked = uvcFlip180,
+                    onCheckedChange = {
+                        uvcFlip180 = it
+                        prefs.uvcFlip180 = it
+                        status = if (it) "UVC 预览已翻转 180°" else "UVC 预览恢复正常方向"
+                    }
+                )
+            }
+            Button(
+                onClick = {
+                    val dir = java.io.File(
+                        getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES), "uvc"
+                    )
+                    val f = java.io.File(
+                        dir,
+                        "uvc_raw_%d.bin".format(System.currentTimeMillis())
+                    )
+                    status = if (cam.startRawDump(f, 30))
+                    "正在抓 30 个 URB → " + f.absolutePath
+                else "抓包失败（摄像头未出流）"
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("抓原始 UVC 字节（诊断）") }
+        }
+        Button(
+            onClick = {
+                try { cam.stop(); cam.close() } catch (_: Exception) {}
+                showUvc = false
+                uvcOptions = emptyList()
+                uvcSelected = null
+                status = "摄像头已关闭"
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("关闭摄像头") }
+    }
+
+    // ---------------- 眼镜 ----------------
+
+    @Composable
+    private fun GlassesTab() {
+        Text("亮度", style = MaterialTheme.typography.titleSmall)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("自动亮度")
+                Note(if (autoBrightness) "眼镜按环境光自己调。拖动下面的滑块会转为手动" else "手动")
+            }
+            Switch(checked = autoBrightness, onCheckedChange = { setAutoBrightnessByUser(it) })
+        }
+    // 自动时滑块跟着眼镜的实际亮度走；正在拖就不跟
+        var drag by androidx.compose.runtime.remember { mutableStateOf<Float?>(null) }
+        androidx.compose.runtime.LaunchedEffect(autoBrightness, usbOpen) {
+            while (autoBrightness && usbOpen) {
+                val now = withContext(Dispatchers.IO) {
+                    runCatching { usb.connection?.let { LcdControl.readStatus(it)?.luminance } }.getOrNull()
+                }
+                if (now != null && autoBrightness) brightness = now.coerceIn(100, 254)
+                delay(2000)
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Slider(
+                value = drag ?: brightness.toFloat(),
+                onValueChange = { drag = it },
+                onValueChangeFinished = {
+                    drag?.let { changeBrightness(it.toInt()) }
+                    drag = null
+                },
+                valueRange = 100f..254f,
+                enabled = usbOpen,
+                modifier = Modifier.weight(1f)
+            )
+            Text("%d%%".format((((drag ?: brightness.toFloat()) - 100f) / 154f * 100f).toInt()))
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("画面翻转 180°")
+                Text(
+                    if (flip180) "已翻转" else "正常方向，立即生效",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (flip180) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(checked = flip180, onCheckedChange = { applyFlip180(it) })
+        }
+
+        HorizontalDivider()
+        Text("Fn 按键和传感器", style = MaterialTheme.typography.titleSmall)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("读取按键和传感器")
+                Note("关着时 Fn 键不起作用，HUD 也没有光照和水平")
+            }
+            Switch(
+                checked = hidOn, enabled = usbOpen || hidOn,
+                onCheckedChange = { if (it) startHidSensor() else stopHidSensor() }
+            )
+        }
+        val acts = HidAction.entries
+        com.wzqvip.glxsscast.uvc.ChoiceRow("单击", acts.map { it.short }, hidClickAction.ordinal) {
+            hidClickAction = acts[it]
+            prefs.hidClickAction = acts[it].id
+        }
+        com.wzqvip.glxsscast.uvc.ChoiceRow("长按", acts.map { it.short }, hidLongAction.ordinal) {
+            hidLongAction = acts[it]
+            prefs.hidLongAction = acts[it].id
+        }
+        Note("放投过来的视频时，单击固定是暂停 / 继续")
+        if (hidOn) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                LevelBubble(attitude, HidSensor.GYRO_FSR_DPS[gyroFsr], Modifier.size(120.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        String.format(Locale.US, "俯仰 %+.0f°  横滚 %+.0f°", attitude.pitch, attitude.roll),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    OutlinedButton(onClick = { calibrateLevel() }) { Text("把现在设为水平") }
+                }
+            }
+        }
+
+        HorizontalDivider()
+        Text("音量", style = MaterialTheme.typography.titleSmall)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = { volume = AudioEnh.stepVolume(this@MainActivity, -1) },
+                modifier = Modifier.weight(1f)
+            ) { Text("音量 −") }
+            Text(volume.line(), modifier = Modifier.weight(1f))
+            Button(
+                onClick = { volume = AudioEnh.stepVolume(this@MainActivity, +1) },
+                modifier = Modifier.weight(1f)
+            ) { Text("音量 +") }
+        }
+
+        HorizontalDivider()
+        Text("连接", style = MaterialTheme.typography.titleSmall)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(onClick = { connectByUser() }, enabled = !usbOpen, modifier = Modifier.weight(1f)) { Text("连接眼镜") }
+            Button(
+                onClick = {
+                    reconnectPaused = true
+                    status = "已断开（自动重连暂停；插拔或点「连接眼镜」恢复）"
+                // 先停投屏，再在后台停 UVC/HID 并关 USB：以前这里直接在主线程
+                // usb.close()，HID/UVC 线程不停（HID 之后再也起不来），
+                // 而且 close 要等正在发的 1 MB 帧（最长 5 s）→ 主线程卡顿。
+                    try {
+                        if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
+                    } catch (t: Throwable) {
+                        Oplog.logf("CAST", "断开: stop cast 异常 %s", t.javaClass.simpleName)
+                    }
+                    cleanupUsbAsync(null, force = true)
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text("断开") }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Text("拔插自动重连", modifier = Modifier.weight(1f))
+            Switch(
+                checked = autoReconnect,
+                onCheckedChange = {
+                    autoReconnect = it
+                    prefs.autoReconnect = it
+                    status = if (it) "自动重连已开启" else "自动重连已关闭"
+                }
+            )
+        }
+    }
+
+    // ---------------- 高级 ----------------
+
+    @Composable
+    private fun AdvancedTab() {
+        Note("诊断和测试用，平时不用动。")
+        Fold("眼镜状态和版本") {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { readStatusFields() },
+                    enabled = usbOpen && !busy,
+                    modifier = Modifier.weight(1f)
+                ) { Text("读取状态") }
+
+
+                Button(
+                    onClick = { readProductInfo() },
+                    enabled = usbOpen && !busy,
+                    modifier = Modifier.weight(1f)
+                ) { Text("读产品信息") }
+            }
+
+            Button(
+                onClick = { openScreen() },
+                enabled = usbOpen,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("开屏（switch=1 + 显示模式 2）") }
+            Button(
+                onClick = { readFirmwareVersion() },
+                enabled = usbOpen && !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("读取真实固件版本") }
+            if (statusFields.isNotEmpty()) {
+                Text(
+                    statusFields,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+        Fold("固件") {
+            Text(
+                firmwareInfo,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Button(
+                onClick = { loadFirmwareManually() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("加载固件（引导模式 03E7:2150）") }
+            OutlinedButton(
+                onClick = { rebuildFirmwareCache() },
+                enabled = !firmwareBusy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("重新解包内置固件（sha256 校验）") }
+
+            Text(
+                "固件卡死（UVC 无帧 / 投屏和色条都没画面，但 USB 还能查状态）时：\n" +
+                    "① 先点摄像头卡片里的「复位眼镜」；没反应再拔插眼镜 USB → 设备会以 03E7:2150 出现；\n" +
+                    "② App 会自动灌内置固件（约 2 秒），等它重新枚举成 2E09:0030；\n" +
+                    "③ 再点「连接眼镜」，然后开摄像头 / 发色条。\n" +
+                    "固件随 APK 分发、首次启动解包到应用私有目录，不需要 adb push。\n" +
+                    "仓库与原理/证据: https://github.com/wzqvip/glxss3-GLXSSME-rebuild\n开发者 bilibili: 塔可Tacoin",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        Fold("测试图（会先停止投屏）") {
+            Button(
+                onClick = { sendAsync(LcdProtocol.bars()) },
+                enabled = usbOpen && !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("发送测试色条") }
+
+            Button(
+                onClick = { sendAsync(LcdProtocol.solid(0x18, 0x88, 0xFF)) },
+                enabled = usbOpen && !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("发送纯色 (蓝)") }
+
+            Button(
+                onClick = { sendAsync(LcdProtocol.solid(0, 0, 0)) },
+                enabled = usbOpen && !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("发送黑屏") }
+        }
+        Fold("传感器数据") {
+            OutlinedButton(
+                onClick = { cycleHidMode() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("读法: ${hidMode.label}") }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { accFsrMenu = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("acc ±${HidSensor.ACC_FSR_G[accFsr]}g") }
+                    DropdownMenu(
+                        expanded = accFsrMenu,
+                        onDismissRequest = { accFsrMenu = false }
+                    ) {
+                        HidSensor.ACC_FSR_G.forEachIndexed { i, g ->
+                            DropdownMenuItem(
+                                text = { Text("±${g}g" + if (i == accFsr) " ✓" else "") },
+                                onClick = { selectAccFsr(i); accFsrMenu = false }
+                            )
+                        }
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { gyroFsrMenu = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("gyro ±${HidSensor.GYRO_FSR_DPS[gyroFsr]}°/s") }
+                    DropdownMenu(
+                        expanded = gyroFsrMenu,
+                        onDismissRequest = { gyroFsrMenu = false }
+                    ) {
+                        HidSensor.GYRO_FSR_DPS.forEachIndexed { i, d ->
+                            DropdownMenuItem(
+                                text = { Text("±${d}°/s" + if (i == gyroFsr) " ✓" else "") },
+                                onClick = { selectGyroFsr(i); gyroFsrMenu = false }
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                hwFsrLine,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { estimateAccRange() },
+                    enabled = !fsrEstimating,
+                    modifier = Modifier.weight(1f)
+                ) { Text(if (fsrEstimating) "采样中…" else "自动估计量程") }
+            }
+            Text(
+                fsrEstimate,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                String.format(
+                    Locale.US, "|acc| = %.2f g  (raw %.0f)",
+                    attitude.accMagG, attitude.accRawMag
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                String.format(
+                    Locale.US, "acc = (%.2f, %.2f, %.2f) g",
+                    attitude.acc.x, attitude.acc.y, attitude.acc.z
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                String.format(
+                    Locale.US, "gyro = (%.0f, %.0f, %.0f) °/s",
+                    attitude.gyro.x, attitude.gyro.y, attitude.gyro.z
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                hidInfo,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            if (hidHex.isNotEmpty()) {
+                Text(
+                    "raw: $hidHex",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+        Fold("声音测试") {
+            Button(
+                onClick = {
+                    launchSafe {
+                        val r = withContext(Dispatchers.IO) { Peripherals.micRms() }
+                        status = if (r < 0) "麦克风不可用" else "麦克风 RMS = " + r
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("麦克风电平测试") }
+
+            Button(
+                onClick = {
+                    launchSafe {
+                        val ok = withContext(Dispatchers.IO) {
+                            Peripherals.playTone(440.0, 1.0)
+                        }
+                        status = if (ok) "已播放 440Hz（应走眼镜扬声器）" else "播放失败"
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("播放测试音（眼镜扬声器）") }
+            Button(
+                onClick = { refreshAudioDevices() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("刷新输入设备（USB 麦克风优先）") }
+            if (micDevices.isNotEmpty()) {
+                Text(
+                    micDevices.joinToString("\n"),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            } else {
+                Text(
+                    "未发现输入设备（或 RECORD_AUDIO 未授权）",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { runAudioProbe() },
+                    modifier = Modifier.weight(1f)
+                ) { Text("实测 1s（采样率/RMS）") }
+                Button(
+                    onClick = { runDuplexTest() },
+                    modifier = Modifier.weight(1f)
+                ) { Text("双向通话 2s") }
+            }
+            Text(
+                audioInfo,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        Fold("压力测试（投屏 + 摄像头 + 录像 30 秒）") {
+            Button(
+                onClick = { startStress() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (stressRunning) "中止压力测试" else "开始压力测试（30 秒）") }
+            if (stressInfo.isNotEmpty()) {
+                Text(
+                    stressInfo,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+        Fold("日志和调试命令") {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                Text(
+                    "允许 adb 调试命令（am start --es cmd …）",
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = debugIntents,
+                    onCheckedChange = {
+                        debugIntents = it
+                        prefs.debugIntents = it
+                        status = if (it) {
+                            "已允许外部调试命令（其它 App 也能触发，用完请关掉）"
+                        } else {
+                            "已关闭外部调试命令"
+                        }
+                    }
+                )
+            }
+            Text(
+                crashInfo,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { openCrashSnapshot() },
+                    modifier = Modifier.weight(1f)
+                ) { Text("查看 crash_last.txt") }
+                Button(
+                    onClick = {
+                        Oplog.dumpCrash("manual")
+                        updateCrashInfo()
+                        status = "已写入 crash_last.txt（最后 200 条）"
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("立即 dump") }
+            }
+        }
+    }
 }
-
-
-
-
-
-
-
-
-
-

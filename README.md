@@ -94,7 +94,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 # filesDir/firmware/ 并做 sha256 校验，不需要再 adb push
 ```
 
-打开 App：连接眼镜 → 开始投屏（第一次点一下「开始」）→ 摄像头/亮度/测试图都在同一页。
+打开 App：连接眼镜 → 开始投屏（第一次点一下「开始」）→ 页面分「投屏 / 摄像头 / 眼镜 / 高级」四页。
 
 > 固件版权归亮亮视野（LLVision）所有：APK 内含镜像仅用于把自家处于 `03E7:2150`
 > 引导模式的眼镜恢复成 `2E09:0030`，**禁止商用**。详见 [NOTICE.md](NOTICE.md)。

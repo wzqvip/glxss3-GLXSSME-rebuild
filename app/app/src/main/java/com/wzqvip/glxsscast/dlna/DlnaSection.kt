@@ -35,7 +35,7 @@ fun DlnaSection() {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("视频 App 投屏（DLNA）", style = MaterialTheme.typography.bodyMedium)
+                Text("视频 App 投屏（DLNA）", style = MaterialTheme.typography.titleSmall)
                 Text(
                     if (!ui.running) "打开后，视频 App 的「投屏」列表里会出现「${DlnaService.NAME}」，可以就在这台手机上投"
                     else if (ui.address.isEmpty()) "没有局域网：请连 Wi-Fi 或打开热点"
@@ -95,7 +95,7 @@ fun DlnaSection() {
 /** 眼镜画面上的常驻小字：手机投屏和视频投屏共用。改了半秒内生效。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun HudSection() {
+fun HudSection(onItems: (Int) -> Unit = {}) {
     val p = Prefs.get(LocalContext.current)
     var items by remember { mutableStateOf(p.hudItems) }
     var corner by remember { mutableStateOf(p.hudCorner) }
@@ -109,14 +109,14 @@ fun HudSection() {
         }
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("HUD（手机投屏和视频投屏共用）", style = MaterialTheme.typography.bodyMedium)
+        Text("HUD（手机投屏和视频投屏共用）", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             VideoHud.ITEMS.forEach { (bit, name) ->
-                FilterChip(items and bit != 0, onClick = { items = items xor bit; p.hudItems = items }, label = { Text(name) })
+                FilterChip(items and bit != 0, onClick = { items = items xor bit; p.hudItems = items; onItems(items) }, label = { Text(name) })
             }
         }
         Text(
-            "全不选 = 不显示。「剩余」只在放视频时有；「光照」「水平」来自眼镜传感器，要先启动 HID",
+            "全不选 = 不显示。「剩余」只在放视频时有；选「光照」「水平」会自动打开眼镜传感器",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

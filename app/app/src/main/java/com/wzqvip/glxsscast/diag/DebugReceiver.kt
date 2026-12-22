@@ -59,7 +59,7 @@ class DebugReceiver : BroadcastReceiver() {
                     Log.i(TAG, ExpHarness.flashBoot(app, intent.getStringExtra("img")))
                 }
                 "system_reset" -> bg("ExpReset") { Log.i(TAG, ExpHarness.systemReset(app)) }
-                "bright", "mode", "screen", "roll", "autobright", "led" -> {
+                "bright", "mode", "screen", "roll", "autobright", "led", "status" -> {
                     val v = intent.getIntExtra("value", 0)
                     bg("ExpLcd") { Log.i(TAG, ExpHarness.lcdControl(app, cmd, v)) }
                 }

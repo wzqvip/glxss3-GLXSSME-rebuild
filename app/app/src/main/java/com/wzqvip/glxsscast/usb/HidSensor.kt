@@ -211,6 +211,12 @@ class HidSensor(private val link: UsbLink) {
 
     private fun runLoop() {
         try {
+            // 固件上电后默认不出加速度 / 陀螺数据，每次启动都先使能
+            try {
+                link.connection?.let { LcdControl.enableMotion(it) }
+            } catch (t: Throwable) {
+                Oplog.logf("HID", "使能传感器异常 %s", t.message)
+            }
             if (mode == Mode.POLL) pollLoop() else interruptLoop()
         } finally {
             // 线程因连接关闭/异常自行退出时把 running 归位，下次 start() 才能重启

@@ -182,8 +182,13 @@ class Prefs private constructor(ctx: Context) {
 
     // ---- 开关 ----
     var autoBrightness: Boolean
-        get() = sp.getBoolean(KEY_AUTO_BRIGHT, false)
+        get() = sp.getBoolean(KEY_AUTO_BRIGHT, true)
         set(v) { sp.edit().putBoolean(KEY_AUTO_BRIGHT, v).apply() }
+
+    /** 手动亮度（100..254），自动亮度关着时用 */
+    var brightness: Int
+        get() = sp.getInt("brightness", 180).coerceIn(100, 254)
+        set(v) { sp.edit().putInt("brightness", v).apply() }
 
     var hidEnabled: Boolean
         get() = sp.getBoolean(KEY_HID, false)

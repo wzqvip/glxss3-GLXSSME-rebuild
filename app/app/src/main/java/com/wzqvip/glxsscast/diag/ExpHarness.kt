@@ -313,6 +313,7 @@ object ExpHarness {
             "roll" -> LcdControl.setRoll(c, value)
             "autobright" -> LcdControl.setAutoBrightness(c, value != 0)
             "led" -> LcdControl.setLed(c, value != 0)
+            "status" -> LcdControl.readStatus(c) != null
             else -> false
         }
         return "lcd $op=$value -> $ok"

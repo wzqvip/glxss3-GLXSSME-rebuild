@@ -157,6 +157,32 @@ object LcdControl {
         return xfer(conn, 0x10, if (on) 1 else 0, IFACE_AUX, ByteArray(1), 1) > 0
     }
 
+    /**
+     * 手动亮度下取一次环境光。光感和自动亮度是同一个开关（0x10），固件约每秒按光感改一次亮度，
+     * 所以开 → 读 → 关在同一次 USB 占用里做完（几毫秒）；万一还是撞上了，把亮度改回 [keep]。
+     * @return lux；-1 = 失败
+     */
+    fun sampleLight(conn: UsbDeviceConnection, keep: Int): Int {
+        val r = ByteArray(28)
+        var lux = -1
+        UsbGate.io("light") {
+            val b = ByteArray(1)
+            conn.controlTransfer(REQ_CTRL, 0x10, 1, IFACE_AUX, b, 1, TIMEOUT)
+            for (i in 0 until 5) {
+                if (conn.controlTransfer(REQ_CTRL, 0x16, 0, IFACE_AUX, r, 28, TIMEOUT) == 28) {
+                    lux = (r[2].toInt() and 0xff) or ((r[3].toInt() and 0xff) shl 8)
+                }
+                if (lux > 0) break
+                Thread.sleep(5)
+            }
+            conn.controlTransfer(REQ_CTRL, 0x10, 0, IFACE_AUX, b, 1, TIMEOUT)
+        }
+        val now = readStatus(conn)?.luminance ?: keep
+        if (now != keep) setBrightness(conn, keep)
+        Oplog.logf("CTRL", "手动亮度取光照 lux=%d 亮度=%d/%d", lux, now, keep)
+        return lux
+    }
+
     /** LED 指示灯开关 */
     fun setLed(conn: UsbDeviceConnection, on: Boolean): Boolean {
         return xfer(conn, 0x19, if (on) 1 else 0, IFACE_AUX, ByteArray(1), 1) > 0
@@ -228,6 +254,15 @@ object LcdControl {
             chipId = chip,
             raw = b.copyOf(16)
         )
+    }
+
+    /** 使能罗盘 / 加速度 / 陀螺；光感归自动亮度管，不在这里动 */
+    fun enableMotion(conn: UsbDeviceConnection): Boolean {
+        var ok = true
+        for (op in intArrayOf(0x11, 0x12, 0x14)) {
+            ok = xfer(conn, op, 1, IFACE_AUX, ByteArray(1), 1) > 0 && ok
+        }
+        return ok
     }
 
     /**

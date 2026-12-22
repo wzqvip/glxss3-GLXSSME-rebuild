@@ -719,12 +719,6 @@ class UvcCamera(private val ctx: Context) {
         // 5) 原厂 vendor 前置序列（显示模式 / LCD 状态读 + XU 0x0d0d 相机开关）
         //    必须在 probe 之前（Frida 抓包 re/liangliang/uvc40.txt 94–101 行）
         vendorPreProbe(c)
-        // 上面这步把 LCD 切回了待机显示模式：眼镜正在显示 HUD / 摄像头画面时要切回来
-        try {
-            onDisplayModeReset?.invoke()
-        } catch (t: Throwable) {
-            Oplog.logf("UVC", "onDisplayModeReset 异常 %s", t.message)
-        }
 
         // 6) probe / commit
         if (!probeAndCommit(c, alt.id, f, fr)) return false
@@ -1208,6 +1202,14 @@ class UvcCamera(private val ctx: Context) {
         val mode1 = LcdControl.setDisplayMode(c, 1)
         val status = LcdControl.readStatus(c)
         val mode1b = LcdControl.setDisplayMode(c, 1)
+        // 上面几步把 LCD 切回了待机显示模式：眼镜正在显示 HUD / 摄像头画面时要切回来
+        try {
+            onDisplayModeReset?.invoke()
+        } catch (t: Throwable) {
+            Oplog.logf("UVC", "onDisplayModeReset 异常 %s", t.message)
+        }
+        // 通电必须是 commit 前的最后一步：真机上通电到 commit 超过约 60 ms，就只出一帧然后没数据
+        // （上面恢复画面要传 1 MB，约 30–60 ms，放在通电之后就会越线）
         val xu = LcdControl.vendorXuSwitch(c, true)
         Oplog.logf(
             "UVC", "pre-probe vendor: mode1=%b status=%s mode1#2=%b xu0x0d0d=%b ms=%d",
