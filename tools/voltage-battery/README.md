@@ -17,11 +17,14 @@
 
 安装：把 `module/` 里的文件打成 zip，在 APatch 里刷入。
 
-## statusbar/ — 状态栏电压（Xposed 模块）
-
-把状态栏的「74%」改成「74% 3.96V」。需要 Zygisk + LSPosed/Vector，作用域只选「系统界面」，
-并把 LineageOS 的电量百分比设为显示在图标旁边。
+## statusbar/ — 电压显示（一个 APK，两种方式）
 
     cd statusbar && gradle assembleDebug
 
-状态：能编译、能安装；**尚未在真机上看到效果**（那台手机缺 Zygisk，Vector 没有注入）。
+**常驻通知（不需要 Zygisk，已在真机上使用）**：点一次「状态栏电压」图标即打开。下拉显示
+电量、电压、电流、温度，状态栏图标就是电压数字。跟着系统电池广播更新，电量模块约每 30 秒
+催一次。展开通知点「关闭」停用；开着的话开机后自动恢复。
+
+**接在百分比后面（Xposed）**：把「74%」改成「74% 3.96V」。需要 Zygisk + LSPosed/Vector，
+作用域只选「系统界面」，并把 LineageOS 的电量百分比设为显示在图标旁边。
+**尚未在真机上看到效果**：那台手机缺 Zygisk，Vector 没有注入。
