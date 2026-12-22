@@ -78,6 +78,33 @@ class UpnpTest {
         assertEquals(0.5f, LcdMath.uncrop(0.5f, 0.1f, 331).scale, 0f)
     }
 
+    /** 把一段片源喂给 FramePacer；放出时刻带 ±8 ms 抖动，返回上屏间隔（ms） */
+    private fun pace(fps: Double, n: Int = 300): List<Double> {
+        val p = FramePacer()
+        val r = java.util.Random(1)
+        val due = (0 until n).mapNotNull { i ->
+            val pts = Math.round(i * 1e6 / fps)
+            p.due(pts, 5_000_000_000L + pts * 1000 + ((r.nextDouble() - 0.5) * 16e6).toLong())
+        }
+        return due.zipWithNext { a, b -> (b - a) / 1e6 }.drop(60)
+    }
+
+    @Test fun pacerIsEvenAndHalvesHighFrameRates() {
+        for ((fps, step) in listOf(24.0 to 41.667, 25.0 to 40.0, 29.97 to 33.367, 30.0 to 33.333, 50.0 to 40.0, 59.94 to 33.367, 60.0 to 33.333)) {
+            val gaps = pace(fps)
+            assertTrue("$fps", gaps.isNotEmpty())
+            for (g in gaps) assertEquals("$fps", step, g, 0.6)
+        }
+    }
+
+    @Test fun pacerResyncsAfterSeek() {
+        val p = FramePacer()
+        p.due(0, 1_000_000_000L)
+        p.due(33_333, 1_033_333_000L)
+        assertEquals(2_000_000_000L, p.due(90_000_000, 2_000_000_000L))
+        assertEquals(3_000_000_000L, p.due(5_000_000, 3_000_000_000L))
+    }
+
     @Test fun hudText() {
         val all = VideoHud.CLOCK or VideoHud.REMAIN or VideoHud.BATTERY or VideoHud.VOLTAGE
         assertEquals("3.97V  7%  -1:05  22:20", VideoHud.text(all, "22:20", 65_000, 7, 3973))

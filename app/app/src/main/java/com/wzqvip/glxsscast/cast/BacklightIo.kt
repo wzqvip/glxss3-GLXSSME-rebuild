@@ -96,7 +96,7 @@ object BacklightIo {
     private const val KEY_PENDING = "pending_orig"
     private const val KEY_PATH = "pending_path"
 
-    private fun exec(cmd: String, timeoutMs: Long = 4000): Pair<Int, String>? {
+    internal fun exec(cmd: String, timeoutMs: Long = 4000): Pair<Int, String>? {
         return try {
             val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             val out = StringBuilder()

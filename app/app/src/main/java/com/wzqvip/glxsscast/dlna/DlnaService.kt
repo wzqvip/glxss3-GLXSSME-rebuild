@@ -133,6 +133,7 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
     private val clock = SimpleDateFormat("HH:mm", Locale.getDefault())
     private var statAt = 0L
     private var statSent = 0L
+    private var statLate = 0L
     private var statDecoded = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -238,6 +239,7 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
                 // 眼镜只有 640×400，多码率流不用拉 1080p
                 trackSelectionParameters = trackSelectionParameters.buildUpon().setMaxVideoSize(1280, 720).build()
                 setVideoSurface(lcd.surface)
+                setVideoFrameMetadataListener { ptsUs, releaseNs, _, _ -> lcd.onFrameReleased(ptsUs, releaseNs) }
                 addAnalyticsListener(object : AnalyticsListener {
                     override fun onVideoDecoderInitialized(t: AnalyticsListener.EventTime, name: String, at: Long, ms: Long) =
                         Oplog.logf("DLNA", "视频解码器 %s", name)
@@ -422,11 +424,13 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
             if (!stopped && now - statAt >= 10_000) {
                 val s = (now - statAt) / 1000f
                 if (statAt > 0 && s < 30) Oplog.logf(
-                    "DLNA", "%s pos=%s 解码 %.1f fps 上屏 %.1f fps", transportState(), Upnp.time(player.currentPosition),
-                    (lcd.decoded - statDecoded) / s, (lcd.sent - statSent) / s
+                    "DLNA", "%s pos=%s 解码 %.1f fps 上屏 %.1f fps 丢 %d %s", transportState(), Upnp.time(player.currentPosition),
+                    (lcd.decoded - statDecoded) / s, (lcd.sent - statSent) / s, lcd.late - statLate,
+                    lcd.cadence.take() ?: ""
                 )
                 statAt = now
                 statSent = lcd.sent
+                statLate = lcd.late
                 statDecoded = lcd.decoded
             }
             main.postDelayed(this, TICK_MS)

@@ -17,6 +17,7 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.text.TextPaint
 import android.text.TextUtils
 import android.view.Surface
@@ -26,6 +27,7 @@ import com.wzqvip.glxsscast.usb.UsbLink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -36,8 +38,8 @@ import java.util.concurrent.TimeUnit
  * 解码器 → SurfaceTexture（OES 纹理）→ 640×400 pbuffer（等比缩放 + 进度条叠层）→ glReadPixels → USB
  * ```
  *
- * 每个解码帧都要 updateTexImage（否则解码器会被堵住），但只有发送队列空了才读回；
- * 一帧在发、一帧备好，吞吐由 USB 决定（约 33 ms / 帧），来不及的帧直接丢。
+ * 播放器会提前交出画面，所以先画好排队，到该显示的时刻才发（[FramePacer]），否则会忽快忽慢。
+ * 发送要约 27 ms，因此提前 [LEAD_NS] 开始发，画面和声音才对得上。
  */
 class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
 
@@ -67,6 +69,11 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         const val W = LcdProtocol.WIDTH
         const val H = LcdProtocol.HEIGHT
         const val FAIL_LIMIT = 5
+        const val LEAD_NS = 28_000_000L
+        /** 播放器最多提前约 50 ms，30 fps 下就是 2 帧；再加正在发的、刚发完的和一个余量 */
+        const val BUFFERS = 6
+        /** 超过这么久没有新视频帧，才为叠层单独发一帧 */
+        const val STILL_NS = 120_000_000L
         const val VS = "attribute vec4 p; attribute vec4 t; uniform mat4 m; uniform vec2 s; varying vec2 v;" +
             "void main(){ gl_Position = vec4(p.xy * s, 0.0, 1.0); v = (m * t).xy; }"
         /**
@@ -82,7 +89,7 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         val IDENTITY = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
     }
 
-    private val gl = HandlerThread("dlna-gl").apply { start() }
+    private val gl = HandlerThread("dlna-gl", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(gl.looper)
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -112,16 +119,30 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
     private var overlayUploaded = false
     private val overlayBmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
 
-    // ---- 发送：front 在发，back 备好 ----
+    // ---- 发送队列（lock 保护）----
+    /** [dueNs] = 该显示的时刻（nanoTime）；0 = 立刻 */
+    private class Frame(val data: ByteArray) {
+        var dueNs = 0L
+    }
+
     private val lock = Object()
-    private var back = LcdProtocol.frame(ByteArray(LcdProtocol.PAYLOAD_SIZE))
-    private var front = LcdProtocol.frame(ByteArray(LcdProtocol.PAYLOAD_SIZE))
-    private var full = false
+    private val free = ArrayDeque<Frame>().apply {
+        repeat(BUFFERS) { addLast(Frame(LcdProtocol.frame(ByteArray(LcdProtocol.PAYLOAD_SIZE)))) }
+    }
+    private val ready = ArrayDeque<Frame>()
+    /** 最近发出的一帧，调试截图用 */
+    private var shown: Frame? = null
+    @Volatile var late = 0L; private set
+    private val pacer = FramePacer()
+    private var lastVideoNs = 0L
+    /** 播放器给的「显示时刻 → 片源时间戳」，解码线程写、GL 线程读 */
+    private val ptsByRelease = ConcurrentHashMap<Long, Long>()
     private val pixels = ByteBuffer.allocateDirect(LcdProtocol.PAYLOAD_SIZE).order(ByteOrder.nativeOrder())
     @Volatile private var alive = true
     /** false = 不占用眼镜（没在播） */
     @Volatile private var enabled = false
     @Volatile var sent = 0L; private set
+    val cadence = Cadence()
     @Volatile var decoded = 0L; private set
 
     init {
@@ -138,6 +159,12 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         Thread({ sendLoop() }, "dlna-lcd").apply { isDaemon = true }.start()
     }
 
+    /** 播放线程：某一帧马上要交给 [surface] */
+    fun onFrameReleased(ptsUs: Long, releaseNs: Long) {
+        if (ptsByRelease.size > 64) ptsByRelease.clear()
+        ptsByRelease[releaseNs] = ptsUs
+    }
+
     fun setVideoSize(w: Int, h: Int, pixelAspect: Float) {
         videoW = w
         videoH = h
@@ -150,16 +177,23 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         handler.post {
             fit = f
             dirty = true
-            render()
+            renderStill()
         }
     }
 
     fun setEnabled(on: Boolean) {
         enabled = on
         handler.post {
-            if (!on) hasVideo = false
+            if (!on) {
+                hasVideo = false
+                pacer.reset()
+                synchronized(lock) {
+                    free.addAll(ready)
+                    ready.clear()
+                }
+            }
             dirty = on
-            render()
+            renderStill()
         }
     }
 
@@ -169,13 +203,13 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
             overlay = o
             overlayUploaded = false
             dirty = true
-            render()
+            renderStill()
         }
     }
 
     /** 调试：把最近准备好的一帧（发给眼镜的原始像素）存成 PNG */
     fun dump(f: java.io.File) {
-        val px = synchronized(lock) { front.copyOfRange(LcdProtocol.HEADER_SIZE, front.size) }
+        val px = synchronized(lock) { shown?.data?.let { it.copyOfRange(LcdProtocol.HEADER_SIZE, it.size) } } ?: return
         val b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
         b.copyPixelsFromBuffer(ByteBuffer.wrap(px))
         f.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -265,12 +299,31 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         decoded++
         hasVideo = true
         dirty = true
-        render()
+        val ts = s.timestamp
+        val pts = ptsByRelease.remove(ts) ?: (ts / 1000)
+        val due = pacer.due(pts, ts) ?: return
+        lastVideoNs = System.nanoTime()
+        render(due)
     }
 
-    private fun render() {
-        if (!dirty || !enabled || !alive || surface == null) return
-        synchronized(lock) { if (full) return }
+    /** 画面没在动时（暂停、缓冲、改设置）才单独发；在播就等下一个视频帧一起带出去，不抢 USB */
+    private fun renderStill() {
+        handler.removeCallbacks(retryStill)
+        if (!dirty || !enabled) return
+        if (System.nanoTime() - lastVideoNs > STILL_NS) render(0L)
+        // 刚暂停：最后一个视频帧才过去不久，稍后补画，否则暂停状态显示不出来
+        else handler.postDelayed(retryStill, STILL_NS / 1_000_000)
+    }
+
+    private val retryStill = Runnable { renderStill() }
+
+    private fun render(dueNs: Long) {
+        if (!enabled || !alive || surface == null) return
+        val target = synchronized(lock) { free.removeFirstOrNull() }
+        if (target == null) {
+            if (dueNs != 0L) late++
+            return
+        }
         dirty = false
         GLES20.glViewport(0, 0, W, H)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -307,9 +360,10 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         pixels.clear()
         GLES20.glReadPixels(0, 0, W, H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
         pixels.position(0)
+        pixels.get(target.data, LcdProtocol.HEADER_SIZE, LcdProtocol.PAYLOAD_SIZE)
         synchronized(lock) {
-            pixels.get(back, LcdProtocol.HEADER_SIZE, LcdProtocol.PAYLOAD_SIZE)
-            full = true
+            target.dueNs = dueNs
+            ready.addLast(target)
             lock.notifyAll()
         }
     }
@@ -382,24 +436,24 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
     // ---------------------------------------------------------------- 发送线程
 
     private fun sendLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         var fails = 0
         while (alive) {
-            synchronized(lock) {
-                while (alive && !full) lock.wait(1000)
-                val t = front
-                front = back
-                back = t
-                full = false
-            }
-            if (!alive) return
-            handler.post { render() }
-            if (!enabled) continue
+            val f = next() ?: continue
+            val video = f.dueNs != 0L
             val ok = try {
-                usb.isOpen && usb.sendFrame(front)
+                if (video) cadence.mark(System.nanoTime())
+                usb.isOpen && usb.sendFrame(f.data)
             } catch (t: Throwable) {
                 Oplog.logf("DLNA", "发送异常 %s", t.message)
                 false
             }
+            synchronized(lock) {
+                shown?.let { free.addLast(it) }
+                shown = f
+            }
+            // 刚才没有空位的画面（暂停时的进度条）现在可以画了
+            handler.post { renderStill() }
             if (ok) {
                 sent++
                 fails = 0
@@ -407,6 +461,29 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
                 if (++fails == FAIL_LIMIT) onUsbFail()
                 Thread.sleep(50)
             }
+        }
+    }
+
+    /** 等到队首那一帧该发的时刻，取出来；中途被清空或关闭返回 null */
+    private fun next(): Frame? {
+        synchronized(lock) {
+            while (alive && ready.isEmpty()) lock.wait(1000)
+            if (!alive) return null
+            // 已经来不及：下一帧也到点了，就跳过这一帧，别越积越晚
+            while (ready.size > 1 && ready[1].dueNs - LEAD_NS <= System.nanoTime()) {
+                free.addLast(ready.removeFirst())
+                late++
+            }
+            val f = ready.first()
+            val wait = if (f.dueNs == 0L) 0 else f.dueNs - LEAD_NS - System.nanoTime()
+            if (wait > 0) {
+                // 时间戳异常时最多等 200 ms
+                val capped = minOf(wait, 200_000_000L)
+                lock.wait(capped / 1_000_000, (capped % 1_000_000).toInt())
+                if (wait <= capped && f.dueNs - LEAD_NS > System.nanoTime() + 500_000) return null
+            }
+            if (!alive || ready.firstOrNull() !== f) return null
+            return ready.removeFirst()
         }
     }
 

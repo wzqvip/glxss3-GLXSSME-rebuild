@@ -311,6 +311,8 @@ class MainActivity : ComponentActivity() {
         getSystemService(android.media.projection.MediaProjectionManager::class.java)
     }
 
+    private var castSkipConfirm by mutableStateOf(false)
+
     private val mpLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -541,6 +543,7 @@ class MainActivity : ComponentActivity() {
 
         // ---- 恢复持久化设置 ----
         fillMode = prefs.fillMode.coerceIn(0, 2)
+        castSkipConfirm = prefs.castSkipConfirm
         com.wzqvip.glxsscast.cast.CastService.fillMode = fillMode
         zoom = prefs.zoom
         offsetX = prefs.offsetX
@@ -667,8 +670,7 @@ class MainActivity : ComponentActivity() {
                         status = "投屏前先连接眼镜"
                     } else {
                         status = "请求投屏授权…"
-                        runCatching { mpLauncher.launch(projectionManager.createScreenCaptureIntent()) }
-                            .onFailure { status = "投屏授权启动失败: ${it.message}" }
+                        requestCast()
                     }
                 }
                 "fn_click" -> handleHidEvent(HidSensor.Event.Click(0))
@@ -1670,11 +1672,41 @@ class MainActivity : ComponentActivity() {
             return
         }
         status = "AA 投屏：适应 + 内容区识别，等待系统授权…"
-        runCatching {
-            mpLauncher.launch(projectionManager.createScreenCaptureIntent())
-        }.onFailure {
-            status = "AA 投屏授权启动失败: ${it.javaClass.simpleName}: ${it.message}"
-            Oplog.logf("CAST", "AA 投屏 launch 失败 %s: %s", it.javaClass.simpleName, it.message)
+        requestCast(singleApp = true)
+    }
+
+    /**
+     * 申请投屏。默认整个屏幕；[singleApp] = AA 投屏，要让用户选应用。
+     * 开了「投屏不再询问」时先把系统权限调成这一次需要的状态。
+     */
+    private fun requestCast(singleApp: Boolean = false) {
+        launchSafe {
+            val consent = com.wzqvip.glxsscast.cast.CastConsent
+            if (prefs.castSkipConfirm) {
+                withContext(Dispatchers.IO) { consent.setSkipped(this@MainActivity, !singleApp) }
+            }
+            // createScreenCaptureIntent / launch 在部分 ROM 上会抛（闪退）
+            runCatching { mpLauncher.launch(consent.intent(projectionManager, singleApp)) }.onFailure {
+                status = "投屏授权启动失败: ${it.javaClass.simpleName}: ${it.message}"
+                Oplog.logf("CAST", "launch projection 失败 %s: %s", it.javaClass.simpleName, it.message)
+            }
+        }
+    }
+
+    private fun setSkipConfirm(on: Boolean) {
+        launchSafe {
+            val ok = withContext(Dispatchers.IO) {
+                com.wzqvip.glxsscast.cast.CastConsent.setSkipped(this@MainActivity, on)
+            }
+            // 关闭时即使没有 root 也记为关；此时系统权限可能还在，所以按实际结果提示
+            val now = on && ok
+            prefs.castSkipConfirm = now
+            castSkipConfirm = now
+            status = when {
+                ok && on -> "投屏不再询问，直接投整个屏幕"
+                ok -> "投屏前会先询问"
+                else -> "没有 root 权限，改不了（请在 root 管理器里允许本 App）"
+            }
         }
     }
 
@@ -1912,8 +1944,7 @@ class MainActivity : ComponentActivity() {
                         status = "Fn 长按：未连接眼镜，无法投屏"
                     } else {
                         status = "Fn 长按：请求投屏授权…"
-                        runCatching { mpLauncher.launch(projectionManager.createScreenCaptureIntent()) }
-                            .onFailure { status = "投屏授权启动失败: ${it.message}" }
+                        requestCast()
                     }
                 }
                 HidAction.RECORD_TOGGLE -> {
@@ -2700,20 +2731,21 @@ class MainActivity : ComponentActivity() {
 
                     Button(
                         onClick = {
-                            // createScreenCaptureIntent / launch 在部分 ROM 上会抛（闪退）
-                            runCatching {
-                                mpLauncher.launch(projectionManager.createScreenCaptureIntent())
-                            }.onFailure {
-                                status = "投屏授权启动失败: ${it.javaClass.simpleName}: ${it.message}"
-                                Oplog.logf(
-                                    "CAST", "launch projection 失败 %s: %s",
-                                    it.javaClass.simpleName, it.message
-                                )
-                            }
+                            requestCast()
                         },
                         enabled = usb.isOpen,
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("开始投屏（实时镜像）") }
+                    ) { Text("开始投屏（整个屏幕）") }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("投屏不再询问", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "需要 root。开启后本 App 随时能录屏，不再弹系统确认；AA 投屏仍会让你选应用",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(checked = castSkipConfirm, onCheckedChange = { setSkipConfirm(it) })
+                    }
 
                     // 一键「AA 投屏」：适应模式 + 内容区识别 + 无缩放偏移，再拉起系统授权
                     Button(

@@ -149,6 +149,11 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getInt("dlna_hud_alpha", 100)
         set(v) { sp.edit().putInt("dlna_hud_alpha", v).apply() }
 
+    /** 普通投屏不弹系统确认（CastConsent） */
+    var castSkipConfirm: Boolean
+        get() = sp.getBoolean("cast_skip_confirm", false)
+        set(v) { sp.edit().putBoolean("cast_skip_confirm", v).apply() }
+
     /** DLNA 设备标识：固定下来，视频 App 才会认得是同一台 */
     val dlnaUuid: String
         get() = sp.getString("dlna_uuid", null)
