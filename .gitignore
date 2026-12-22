@@ -9,6 +9,9 @@ jadx-*/
 native/
 firmware/
 
+# 第三方参考资料（原厂 APK、别人写的客户端），只留本地
+/_reference_/
+
 # 构建/临时
 __pycache__/
 *.pyc
