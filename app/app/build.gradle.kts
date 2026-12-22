@@ -32,6 +32,11 @@ android {
     }
     // 单元测试里的 android.util.Log 等返回默认值
     testOptions { unitTests.isReturnDefaultValues = true }
+    // 手势库每种架构十几 MB，只带 64 位 ARM 的
+    packaging {
+        jniLibs.excludes += listOf("x86", "x86_64", "armeabi-v7a").map { "lib/$it/libmediapipe_tasks_vision_jni.so" }
+    }
+    androidResources { noCompress += "task" }
     buildFeatures {
         compose = true
         // Oplog 的 crash 头要带 versionName/versionCode（AGP 8 默认不生成 BuildConfig）
@@ -51,5 +56,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
+    // 手势识别（手机上算），Apache-2.0
+    implementation("com.google.mediapipe:tasks-vision:0.10.21")
     testImplementation("junit:junit:4.13.2")
 }

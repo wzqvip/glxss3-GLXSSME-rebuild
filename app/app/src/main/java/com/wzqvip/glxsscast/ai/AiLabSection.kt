@@ -57,12 +57,14 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
     }
     if (AiLab.status.isNotEmpty()) Text(AiLab.status, style = MaterialTheme.typography.bodyMedium)
     if (AiLab.aiOn) {
-        ChoiceRow("识别", listOf("二维码", "物体"), AiLab.mode) { AiLab.mode = it }
+        ChoiceRow("识别", if (HandTracker.supported) listOf("二维码", "物体", "骨骼", "手势") else listOf("二维码", "物体", "骨骼"), AiLab.mode) { AiLab.mode = it }
         if (AiLab.mode == AiLab.MODE_OBJECT) {
             TypePicker()
+        }
+        if (AiLab.mode != AiLab.MODE_QR) {
             ChoiceRow("范围", listOf("全画面", "中间放大"), if (AiLab.zoom) 1 else 0) { AiLab.zoom = it == 1 }
         }
-        ChoiceRow("眼镜", listOf("画面+框", "只有框", "关"), AiLab.screen) { AiLab.screen = it }
+        ChoiceRow("眼镜", listOf("画面+标记", "只有标记", "关"), AiLab.screen) { AiLab.screen = it }
         AiLab.preview?.let {
             Image(it.asImageBitmap(), "眼镜摄像头画面", Modifier.fillMaxWidth().aspectRatio(16f / 9f))
         }
@@ -90,7 +92,7 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         }
     }
     Text(
-        "扫码：手机解码，不换固件。\nAI 固件：临时换成 G26 固件，在眼镜里识别；识别结果可以显示在眼镜里；期间投屏、拍照和传感器不能用，退出后自动恢复。",
+        "扫码：手机解码，不换固件。\nAI 固件：临时换成 G26 固件，二维码、物体、骨骼在眼镜里识别，手势由手机识别；结果可以显示在眼镜里；期间投屏、拍照和传感器不能用，退出后自动恢复。",
         style = small
     )
 

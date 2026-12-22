@@ -62,7 +62,7 @@ class G26AiTest {
             f[n + y / 2 * 640 + x / 2] = 85
             f[n * 5 / 4 + y / 2 * 640 + x / 2] = -1
         }
-        val b = ByteBuffer.wrap(G26Ai.centerInput(f, 300)).order(ByteOrder.LITTLE_ENDIAN)
+        val b = ByteBuffer.wrap(G26Ai.centerInput(f, 300, 300)).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(300 * 300 * 6, b.capacity())
         for (p in listOf(0, 299, 45000, 89999)) {
             val c = List(3) { G26Ai.half(b.getShort((p * 3 + it) * 2).toInt() and 0xFFFF) }

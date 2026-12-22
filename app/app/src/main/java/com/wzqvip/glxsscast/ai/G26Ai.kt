@@ -297,21 +297,21 @@ class G26Ai private constructor(
         /** 0–255 → (v−127.5)/127.5 的 fp16 */
         private val norm by lazy { ShortArray(256) { toHalf((it - 127.5f) / 127.5f).toShort() } }
 
-        /** 1280×720 I420 正中 640×360 → [size]×[size]，BGR 交错、fp16，作为主机送图的输入 */
-        fun centerInput(f: ByteArray, size: Int): ByteArray {
-            val out = ByteArray(size * size * 6)
+        /** 1280×720 I420 正中 640×360 → [ow]×[oh]，BGR 交错、fp16，作为主机送图的输入 */
+        fun centerInput(f: ByteArray, ow: Int, oh: Int): ByteArray {
+            val out = ByteArray(ow * oh * 6)
             val w = WIDTH / 2; val h = HEIGHT / 2
             val ys = WIDTH * HEIGHT
             // 每个输出点取 2×2 个亮度平均；预先算好列号
-            val xs = IntArray(size) { w / 2 + (it * w + w / 2) / size }
+            val xs = IntArray(ow) { w / 2 + (it * w + w / 2) / ow }
             val lut = norm
             var o = 0
-            for (y in 0 until size) {
-                val row = h / 2 + minOf((y * h + h / 2) / size, h - 2)
+            for (y in 0 until oh) {
+                val row = h / 2 + minOf((y * h + h / 2) / oh, h - 2)
                 val a = row * WIDTH
                 val d = a + WIDTH
                 val cr = ys + (row / 2) * w
-                for (k in 0 until size) {
+                for (k in 0 until ow) {
                     val x = xs[k]
                     val l = ((f[a + x].toInt() and 255) + (f[a + x + 1].toInt() and 255) +
                         (f[d + x].toInt() and 255) + (f[d + x + 1].toInt() and 255) + 2) shr 2
