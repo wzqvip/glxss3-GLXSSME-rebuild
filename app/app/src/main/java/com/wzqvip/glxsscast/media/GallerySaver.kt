@@ -17,7 +17,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 把眼镜摄像头的照片/录像存进**系统相册**（`Pictures/GLXSS3`、`Movies/GLXSS3`）。
+ * 把眼镜摄像头的照片/录像存进**系统相册**（照片和录像都在 `DCIM/GLXSS3`，同一个相册）。
  *
  * - Android 10+（API 29）走 MediaStore：不需要任何存储权限，相册/文件管理器立刻能看到；
  *   先以 `IS_PENDING=1` 插入、写完再置 0，写一半被杀也不会在相册里留下坏文件。
@@ -31,7 +31,7 @@ object GallerySaver {
     private const val TAG = "GallerySaver"
     const val ALBUM = "GLXSS3"
 
-    /** 保存结果：[label] 给用户看（"相册 Pictures/GLXSS3/xxx.jpg" 或私有路径） */
+    /** 保存结果：[label] 给用户看（"相册 DCIM/GLXSS3/xxx.jpg" 或私有路径） */
     data class Saved(val uri: Uri?, val file: File?, val label: String, val bytes: Long)
 
     fun newName(ext: String): String =
@@ -51,17 +51,17 @@ object GallerySaver {
                     put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                     put(
                         MediaStore.Images.Media.RELATIVE_PATH,
-                        Environment.DIRECTORY_PICTURES + "/" + ALBUM
+                        Environment.DIRECTORY_DCIM + "/" + ALBUM
                     )
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 val uri = insertAndWrite(
                     ctx, MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                    values, MediaStore.Images.Media.IS_PENDING
+                    values, MediaStore.Images.Media.IS_PENDING, ::writeExif
                 ) { os -> out.compress(Bitmap.CompressFormat.JPEG, 95, os) } ?: return null
                 val size = sizeOf(ctx, uri)
-                Oplog.logf("MEDIA", "photo → Pictures/%s/%s (%d B)", ALBUM, name, size)
-                Saved(uri, null, "相册 Pictures/$ALBUM/$name", size)
+                Oplog.logf("MEDIA", "photo → DCIM/%s/%s (%d B)", ALBUM, name, size)
+                Saved(uri, null, "相册 DCIM/$ALBUM/$name", size)
             } else {
                 val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), ALBUM)
                 if (!dir.exists() && !dir.mkdirs()) return null
@@ -80,7 +80,7 @@ object GallerySaver {
     }
 
     /**
-     * 录像：把录像器写好的私有 MP4 拷进 `Movies/GLXSS3`，成功后删掉私有副本。
+     * 录像：把录像器写好的私有 MP4 拷进 `DCIM/GLXSS3`，成功后删掉私有副本。
      * MediaMuxer 需要一个可 seek 的文件路径，所以录制时先落在私有目录、结束后再发布。
      * 失败时保留私有文件并返回它（不丢录像）。
      */
@@ -96,7 +96,7 @@ object GallerySaver {
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 put(
                     MediaStore.Video.Media.RELATIVE_PATH,
-                    Environment.DIRECTORY_MOVIES + "/" + ALBUM
+                    Environment.DIRECTORY_DCIM + "/" + ALBUM
                 )
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
@@ -109,8 +109,8 @@ object GallerySaver {
             } else {
                 val size = src.length()
                 src.delete()
-                Oplog.logf("MEDIA", "video → Movies/%s/%s (%d B)", ALBUM, name, size)
-                Saved(uri, null, "相册 Movies/$ALBUM/$name", size)
+                Oplog.logf("MEDIA", "video → DCIM/%s/%s (%d B)", ALBUM, name, size)
+                Saved(uri, null, "相册 DCIM/$ALBUM/$name", size)
             }
         } catch (t: Throwable) {
             Log.e(TAG, "publishVideo failed", t)
@@ -124,6 +124,7 @@ object GallerySaver {
         collection: Uri,
         values: ContentValues,
         pendingKey: String,
+        after: (Context, Uri) -> Unit = { _, _ -> },
         write: (java.io.OutputStream) -> Unit
     ): Uri? {
         val cr = ctx.contentResolver
@@ -131,6 +132,7 @@ object GallerySaver {
         try {
             val os = cr.openOutputStream(uri) ?: throw IllegalStateException("openOutputStream null")
             os.use(write)
+            after(ctx, uri)
             cr.update(uri, ContentValues().apply { put(pendingKey, 0) }, null, null)
             return uri
         } catch (t: Throwable) {
@@ -139,6 +141,43 @@ object GallerySaver {
             throw t
         }
     }
+
+    /** 写拍摄时间：没有的话相册按时间排序会把照片放错位置 */
+    private fun writeExif(ctx: Context, uri: Uri) {
+        try {
+            ctx.contentResolver.openFileDescriptor(uri, "rw")?.use {
+                val exif = android.media.ExifInterface(it.fileDescriptor)
+                val now = Date()
+                val time = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(now)
+                exif.setAttribute(android.media.ExifInterface.TAG_DATETIME, time)
+                exif.setAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL, time)
+                exif.setAttribute("OffsetTimeOriginal", SimpleDateFormat("XXX", Locale.US).format(now))
+                exif.setAttribute(android.media.ExifInterface.TAG_MODEL, "GLXSS3")
+                exif.saveAttributes()
+            }
+        } catch (t: Throwable) {
+            Oplog.logf("MEDIA", "写拍摄时间失败 %s: %s", t.javaClass.simpleName, t.message)
+        }
+    }
+
+    /** 本 App 最近存的一张照片或一段录像，及其类型；没有就返回 null */
+    fun latest(ctx: Context): Pair<Uri, String>? = listOf(
+        MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "image/jpeg",
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video/mp4"
+    ).mapNotNull { (base, mime) ->
+        try {
+            ctx.contentResolver.query(
+                base, arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_ADDED),
+                MediaStore.MediaColumns.DISPLAY_NAME + " LIKE 'GLXSS3\\_%' ESCAPE '\\'", null,
+                MediaStore.MediaColumns.DATE_ADDED + " DESC"
+            )?.use { c ->
+                if (c.moveToFirst()) Triple(android.content.ContentUris.withAppendedId(base, c.getLong(0)), mime, c.getLong(1)) else null
+            }
+        } catch (t: Throwable) {
+            Oplog.logf("MEDIA", "查最近照片失败 %s: %s", t.javaClass.simpleName, t.message)
+            null
+        }
+    }.maxByOrNull { it.third }?.let { it.first to it.second }
 
     private fun sizeOf(ctx: Context, uri: Uri): Long = try {
         ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L

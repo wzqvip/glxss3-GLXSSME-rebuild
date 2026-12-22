@@ -112,6 +112,8 @@ class DebugReceiver : BroadcastReceiver() {
                     com.wzqvip.glxsscast.uvc.UvcCamera.powerCycleMs = intent.getLongExtra("wait", 1000L)
                     bg("ExpUvcSize") { Log.i(TAG, ExpHarness.uvcSize(w)) }
                 }
+                // 让接下来 n 次打开摄像头失败：--ei n 2
+                "uvc_fail" -> com.wzqvip.glxsscast.uvc.UvcCamera.debugFailOpens = intent.getIntExtra("n", 1)
                 "uvc_cycle" -> {
                     val n = intent.getIntExtra("n", 50)
                     val hold = intent.getIntExtra("hold", 400).toLong()

@@ -209,6 +209,15 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getString("mic_pick", null) ?: "mix"
         set(v) { sp.edit().putString("mic_pick", v).apply() }
 
+    /** 摄像头开着时的 Fn 绑定 */
+    var camClickAction: String
+        get() = sp.getString("cam_click_action", null) ?: "snapshot"
+        set(v) { sp.edit().putString("cam_click_action", v).apply() }
+
+    var camLongAction: String
+        get() = sp.getString("cam_long_action", null) ?: "record"
+        set(v) { sp.edit().putString("cam_long_action", v).apply() }
+
     /** 单击绑定（默认拍照：UVC snapshot） */
     var hidClickAction: String
         get() = sp.getString(KEY_HID_CLICK, "snapshot") ?: "snapshot"

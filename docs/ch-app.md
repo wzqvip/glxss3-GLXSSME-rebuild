@@ -72,7 +72,7 @@ com.wzqvip.glxsscast
 | 页 | 内容 |
 |---|---|
 | 投屏 | 开始 / 停止投屏、录下投屏画面、画面模式和微调、询问开关、视频 App 投屏（DLNA）、忽略电池优化（绿点 = 已允许，按钮弹系统确认框）、HUD、Android Auto |
-| 摄像头 | 打开、拍照、录像、眼镜显示、视场、照片尺寸、档位；测光和诊断在「更多摄像头设置」 |
+| 摄像头 | 打开、拍照、录像、打开相册、按键短按 / 长按、眼镜显示、视场、照片尺寸、档位；测光和诊断在「更多摄像头设置」 |
 | 眼镜 | 亮度、180° 翻转、Fn 按键、传感器和水平校准、音量、连接 |
 | 高级 | 状态和版本、固件、测试图、传感器数据、声音测试、压力测试、日志（都默认收起） |
 
@@ -87,8 +87,8 @@ com.wzqvip.glxsscast
 
 | 功能 | 保存位置 | 实现 |
 |---|---|---|
-| 拍照 | 相册 `Pictures/GLXSS3/GLXSS3_yyyyMMdd_HHmmss_SSS.jpg`（JPEG q95） | `UvcCamera.snapshotBitmap()` 锁内复制 → `media/GallerySaver.savePhoto()` |
-| 录像 | 相册 `Movies/GLXSS3/…mp4`（H.264 + AAC） | `VideoRecorder` 录到私有目录 → 结束后 `GallerySaver.publishVideo()` 拷进 MediaStore 并删私有副本 |
+| 拍照 | 相册 `DCIM/GLXSS3/GLXSS3_yyyyMMdd_HHmmss_SSS.jpg`（JPEG q95，EXIF 带拍摄时间） | `UvcCamera.snapshotBitmap()` 锁内复制 → `media/GallerySaver.savePhoto()` |
+| 录像 | 相册 `DCIM/GLXSS3/…mp4`（H.264 + AAC） | `VideoRecorder` 录到私有目录 → 结束后 `GallerySaver.publishVideo()` 拷进 MediaStore 并删私有副本 |
 
 - **声音**：`record/AudioCapture.kt` 用 `AudioRecord` 录眼镜麦克风（`setPreferredDevice` 到 USB 麦克风），
   AAC-LC 48 kHz 单声道；`record/Mux.kt` 等两路轨道都到齐再 `start()`，之前的样本先暂存，
@@ -112,7 +112,12 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 ```
 
 - 读线程不再逐像素转 RGB；拍照时才从最近一帧原始 YUV 现转一张（`UvcCamera.rawSnapshot()`）。
-- 「眼镜显示」三选一：关 / 取景 HUD（摄像头画面 + 信息）/ 摄像头画面（无信息）。后两者会先停手机投屏。
+- 「眼镜显示」三选一：取景 HUD（摄像头画面 + 信息）/ 摄像头画面（无信息）/ 关。前两者会先停手机投屏。
+  打开摄像头出画面后默认是取景 HUD；正在投屏或放视频时不抢屏幕，保持「关」。
+- 打开摄像头后 2.8 s 内收不到 5 帧，或打开报错，就关掉重开，最多自动重试 3 次，之后才显示错误。
+  固件媒体流水线真卡死时重试没用，要「复位眼镜」。调试：`--es cmd uvc_fail --ei n 2` 让接下来 2 次打开失败。
+- 摄像头开着时 Fn 键用单独一套绑定（默认短按拍照、长按录像开关），可选拍照、录像开关、开始录像、结束录像、
+  切换预览模式、变焦、无。出画面后会自动打开按键读取。
   画面由眼镜固件直接上屏，不经过手机，见 [vendor-camera-pipeline.md §2](vendor-camera-pipeline.md)；
   下面的 GPU → 眼镜这一路只在开了 180° 软件翻转时使用。
 - 「视场 1.0× / 1.5× / 2.0×」三个按钮：调用 `UvcCamera.setFov()`，只在 1280×720 可用；

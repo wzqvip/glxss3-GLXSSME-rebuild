@@ -89,16 +89,21 @@ class UvcCamera(private val ctx: Context) {
         /** 超过这个像素数的档位只用于拍照（USB 2.0 只能给到 2–3 fps，也超过编码器常见上限） */
         private const val STILL_ONLY_PIXELS = 1920 * 1080
 
-        /** 拍照切到高分辨率后取第几帧（前面的留给曝光 / 白平衡 / 对焦收敛）；超时就用已收到的最后一帧 */
-        private const val STILL_FRAMES = 3
+        /** 拍照切到高分辨率后取第几帧。实测连续 3 帧亮度相同（2026-12-22），取第 1 帧，每少一帧省约 0.3 s */
+        private const val STILL_FRAMES = 1
         private const val STILL_TIMEOUT_MS = 4000L
 
         private const val POWER_OFF_MS = 100L
 
         /** 720p@30 YV12 = 41.5 MB/s 是实测能稳定跑的上限 */
         private const val MAX_STREAM_BPS = 43_000_000.0
-        /** 换尺寸时开电后的等待（原厂 startCamera 固定睡 1 s）；0 = 不断电（调试对照用） */
-        @Volatile var powerCycleMs = 1000L
+        /**
+         * 换尺寸时开电后的等待；0 = 不断电（调试对照用）。原厂固定睡 1 s，
+         * 2026-12-22 实测 300 ms 仍正常、150 ms 就没数据，取 500 留余量。
+         */
+        @Volatile var powerCycleMs = 500L
+        /** 调试：接下来这么多次打开故意失败，用来验证自动重试 */
+        @Volatile var debugFailOpens = 0
 
 
         /** 目标分辨率（厂商日志实测） */
@@ -784,11 +789,14 @@ class UvcCamera(private val ctx: Context) {
      * 高清拍照（原厂 `takePicture` 的做法）：640×480 → [opt]（3264×2448 / 4128×3104 @10）→ 取一帧
      * → 切回原来的档位和视场。固件只接受从 640×480 直接切到拍照档，所以别的档位要先绕一步。
      * 预览停在上一帧。阻塞，必须在后台线程调用；录像时不要用（会中断录像画面）。
+     * @param onExposed 照片已经取到（之后动没关系），这时还没恢复预览
+     * @param onShot 拿到照片，在恢复预览之前回调；由它负责 recycle
+     * @return 是否拍到
      */
-    fun captureStill(opt: StreamOption): Bitmap? {
-        val prev = selectedOption ?: return null
-        val base = optionList.firstOrNull { it.matches(prev.formatName, TARGET_W, TARGET_H) } ?: return null
-        if (!stillBusy.compareAndSet(false, true)) return null
+    fun captureStill(opt: StreamOption, onExposed: () -> Unit, onShot: (Bitmap) -> Unit): Boolean {
+        val prev = selectedOption ?: return false
+        val base = optionList.firstOrNull { it.matches(prev.formatName, TARGET_W, TARGET_H) } ?: return false
+        if (!stillBusy.compareAndSet(false, true)) return false
         val t0 = SystemClock.elapsedRealtime()
         val fov = fovLevel
         /** 切到 [o] 并等 [frames] 帧；返回是否至少来了一帧 */
@@ -799,17 +807,20 @@ class UvcCamera(private val ctx: Context) {
             latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             return latch.count < frames
         }
-        var bmp: Bitmap? = null
+        var shot = false
         var tFrame = 0L
         try {
             val ready = (prev.width == TARGET_W && prev.height == TARGET_H) || switchTo(base, 2, 3000)
             if (ready && switchTo(opt, STILL_FRAMES, STILL_TIMEOUT_MS)) {
                 tFrame = SystemClock.elapsedRealtime() - t0
+                onExposed()
                 stopStream(powerOff = false)
-                bmp = rawSnapshot()
-                if (bmp != null && (bmp.width != opt.width || bmp.height != opt.height)) {
-                    bmp.recycle()
-                    bmp = null
+                val bmp = rawSnapshot()
+                if (bmp != null && bmp.width == opt.width && bmp.height == opt.height) {
+                    shot = true
+                    onShot(bmp)
+                } else {
+                    bmp?.recycle()
                 }
             }
         } finally {
@@ -818,11 +829,11 @@ class UvcCamera(private val ctx: Context) {
             if (back) backToVideoExposure(fov)
             Oplog.logf(
                 "UVC", "still %dx%d -> %b frame=%dms total=%dms restore=%b fov=%d",
-                opt.width, opt.height, bmp != null, tFrame, SystemClock.elapsedRealtime() - t0, back, fov
+                opt.width, opt.height, shot, tFrame, SystemClock.elapsedRealtime() - t0, back, fov
             )
             stillBusy.set(false)
         }
-        return bmp
+        return shot
     }
 
     /**
@@ -1211,6 +1222,11 @@ class UvcCamera(private val ctx: Context) {
         // 通电必须是 commit 前的最后一步：真机上通电到 commit 超过约 60 ms，就只出一帧然后没数据
         // （上面恢复画面要传 1 MB，约 30–60 ms，放在通电之后就会越线）
         val xu = LcdControl.vendorXuSwitch(c, true)
+        if (debugFailOpens > 0) {
+            debugFailOpens--
+            Oplog.log("UVC", "调试：故意拖过通电窗口，制造「只出一帧」")
+            safeSleep(120)
+        }
         Oplog.logf(
             "UVC", "pre-probe vendor: mode1=%b status=%s mode1#2=%b xu0x0d0d=%b ms=%d",
             mode1, status?.hex() ?: "-", mode1b, xu, SystemClock.elapsedRealtime() - t0
@@ -1633,7 +1649,11 @@ class UvcCamera(private val ctx: Context) {
             // 高清拍照期间预览停在上一帧：8MP 上传到 GPU 没有意义，还会把录像/眼镜尺寸搅乱
             stillLatch?.let {
                 it.countDown()
-                Oplog.logf("UVC", "still frame %dx%d left=%d", w, h, it.count)
+                var sum = 0L
+                var n = 0
+                var i = 0
+                while (i < w * h) { sum += frameBuf[i].toInt() and 0xff; n++; i += 4099 }
+                Oplog.logf("UVC", "still frame %dx%d left=%d luma=%d", w, h, it.count, sum / n.coerceAtLeast(1))
                 countFrame(f, w, h)
                 return
             }
