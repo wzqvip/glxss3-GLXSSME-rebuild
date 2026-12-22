@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.AudioManager
@@ -16,7 +15,6 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.net.wifi.WifiManager
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -48,9 +46,7 @@ import com.wzqvip.glxsscast.lcd.LcdControl
 import com.wzqvip.glxsscast.lcd.LcdProtocol
 import com.wzqvip.glxsscast.settings.Prefs
 import com.wzqvip.glxsscast.usb.UsbLink
-import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -130,7 +126,6 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
     private var error = ""
     private var osdUntil = 0L
     private var lastEvent: Any? = null
-    private val clock = SimpleDateFormat("HH:mm", Locale.getDefault())
     private var statAt = 0L
     private var statSent = 0L
     private var statLate = 0L
@@ -453,7 +448,8 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
             val show = st != "PLAYING" || SystemClock.elapsedRealtime() < osdUntil
             // 进度按秒取整：同一秒内容不变就不重画
             val bar = if (show) VideoLcd.Bar(title, label, pos / 1000 * 1000, dur) else null
-            val hud = hud(pos, dur)
+            // 每次都读设置，页面上改了半秒内生效
+            val hud = VideoHud.current(this, if (dur > 0) dur - pos else null)
             lcd.setOverlay(if (bar != null || hud != null) VideoLcd.Overlay(bar, hud) else null)
         }
         val key = listOf(st, uri, title, dur)
@@ -464,20 +460,6 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notification()) }
         http.publish(Upnp.AV, avVars(st, dur))
         Oplog.logf("DLNA", "状态 %s pos=%s dur=%s", st, Upnp.time(pos), Upnp.time(dur))
-    }
-
-    /** 每次都读设置，页面上改了半秒内生效 */
-    private fun hud(pos: Long, dur: Long): VideoHud? {
-        val p = Prefs.get(this)
-        val items = p.dlnaHudItems
-        if (items == 0) return null
-        val bat = if (items and (VideoHud.BATTERY or VideoHud.VOLTAGE) == 0) null
-        else registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val text = VideoHud.text(
-            items, clock.format(Date()), if (dur > 0) (dur - pos) else null,
-            bat?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1, bat?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
-        )
-        return if (text.isEmpty()) null else VideoHud(text, p.dlnaHudCorner, p.dlnaHudSize, p.dlnaHudAlpha)
     }
 
     private fun avVars(st: String, dur: Long) = linkedMapOf(

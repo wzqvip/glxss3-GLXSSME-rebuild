@@ -123,8 +123,8 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 | 文件 | 作用 |
 |---|---|
 | `cast/CastGeom.kt` | 抓屏帧 → 640×400 的几何映射 + **AA 内容区（letterbox）自动识别** |
-| `cast/CastHud.kt` | HUD 叠加层（时间 / lux / 水平仪气泡），局部 alpha 混合 |
-| `cast/CastHudSection.kt` | 页面上的「内容区识别 + HUD」设置面板 |
+| `cast/CastHud.kt` | 把 HUD 小字混合进投屏帧（内容来自 `dlna/VideoHud.kt`） |
+| `cast/CastHudSection.kt` | 页面上的「内容区识别」设置 |
 | `cast/CastService.kt` | 每帧：`content.tick()` → `CastGeom.map()` → `CastHud.compose()` → 翻转 → USB |
 
 #### 2.2.1 为什么「没显示全 / 宽高比不对」
@@ -165,20 +165,17 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 
 > iPhone/普通投屏场景：整屏没有黑边时识别直接返回「全屏」，三档行为与旧版一致。
 
-#### 2.2.3 HUD 叠加（时间 / lux / 水平仪）
+#### 2.2.3 HUD（手机投屏和视频投屏共用，2026-12-21 起）
 
-`CastHud` 在映射之后、180° 翻转之前把 HUD 混合进 640×400 RGBA（同一帧，不再二选一）：
+一行小字，由 `dlna/VideoHud.kt` 生成，页面「HUD」一组选项同时管两种投屏：
 
-- **只重画变化的部分**：Canvas 画到一张透明 Bitmap 上，时钟 1 Hz、姿态 ~10 Hz；
-  每帧只对每个元素记录的矩形做 alpha 混合（约 1 万像素/帧，占整屏 4%），
-  静态画面几乎零成本。
-- **数据来源**：时间（服务内自己算）、
-  lux/水平仪（`MainActivity` 的 HID 姿态回调 `applySensorReport()` 推进来，28 B 报告里的 u16 lux）。
-  姿态超过 4 s 没更新就画成灰色，不会假装有数据。
-- **三种版式**：四角（水平仪左上 / 时间+lux 右上）、顶部条、底部条。
-  顶部条 24 px 正好落在「适应」模式的上留边里 → **完全不挡 AA 画面**。
-- 透明度 20–100%。通知栏第 4 个动作 `HUD 开/关` 可在息屏时切换。
-- 文字都带黑色描边，浅色地图上也读得清。
+- 内容：时间、剩余、电量、电压、光照、水平，任选；全不选 = 关。「剩余」只在放视频时有。
+- 位置四角、字号三档、亮度三档。内容太长时自动缩小到一行放得下。
+- 光照、水平来自眼镜 HID，要先启动 HID；超过 4 秒没更新或三轴全 0 就不显示。
+- `CastHud` 每半秒看一次内容，变了才重画；每帧只混合文字那一小块。在 180° 翻转之前画。
+- 通知栏 `HUD 开/关` 可在息屏时切换，打开时恢复上次选的内容。
+
+旧版的三种版式（四角 / 顶部条 / 底部条）和左上角的水平仪圆圈已移除。
 
 #### 2.2.4 后台与息屏
 
@@ -206,7 +203,7 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 | 旧 fit（未剥黑边） | 内容 640×295，上下各 52 px 黑边 → `screenshots/aa-mode-fit-legacy-640x295.png` |
 | 旧 cover（未剥黑边） | 左右各切 113/866 = 13% → `screenshots/aa-mode-cover-crop-13pct.png` |
 | 内容区识别 + 三档映射 | `CastGeomTest` 8/8 通过（合成 866×400 帧，断言精确到 ±3 px） |
-| HUD 叠加 | 真机抓帧 → `screenshots/aa-hud-corners-640x400.png`： |
+| HUD 叠加（旧版式） | 真机抓帧 → `screenshots/aa-hud-corners-640x400.png`： |
 | | 水平仪（左上，无姿态数据时灰色）、`20:27:35` 时间 + lux（右上）、 |
 | | 底部导航条「箭头 + 现在 + 驶向Red Iris Dr」（当时的导航功能，现已移除） |
 | 真关屏（Doze） | `mWakefulness=Dozing` 起 **10 s 内 0 帧** → 眼镜画面冻住，「关屏」路线不可行 |
@@ -220,7 +217,7 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 
 1. OpenHeadUnit：分辨率 1280×720，画布落位保持默认（AA 16:9 + 左右黑边）；
 2. App 里点 **「▶ AA 投屏」** → 系统对话框选 **「单个应用」→ OpenHeadUnit** → 开始；
-3. 回到 OpenHeadUnit（AA 画面），必要时开 **「HUD 叠加」**（顶部条最不挡画面）；
+3. 回到 OpenHeadUnit（AA 画面），必要时在「HUD」里选要显示的内容（字号「小」最不挡画面）；
 4. 需要省电/防漏光：通知栏点 **「息屏」**（黑屏 + 亮度 0，点屏幕任意处退出）；
 5. 排障：`adb shell am broadcast -n com.wzqvip.glxsscast/.diag.DebugReceiver --es cmd cast`
    （授权仍需在系统对话框点一下）；「抓帧存 PNG」把当前真正发出去的 640×400 帧落盘
@@ -229,15 +226,18 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 
 ---
 
-### 2.2.7 投屏授权弹窗（`cast/CastConsent.kt`）
+### 2.2.7 投屏授权弹窗（`cast/CastConsent.kt`、`CastService` 待命）
 
-| 入口 | 弹窗 |
-|---|---|
-| 开始投屏、Fn 长按 | Android 14 起默认已选「整个屏幕」，不用再改，只需点「开始」【验】 |
-| 同上，且打开「投屏不再询问」 | 完全不弹【未】。用 root 执行 `cmd appops set <包名> PROJECT_MEDIA allow` |
-| AA 投屏 | 始终弹出选择。必须选「单个应用」，否则息屏遮罩会被抓进画面；免询问已开时，这一次先临时收回权限 |
+**原厂怎么做** 【验】（反编译 2.3.7 和 1.8.4）：没有绕过。`sdk/lcd/CaptureActivity` 每次投屏都调系统的 `createScreenCaptureIntent()`，结果用一次就丢。原厂的另一条路 `createCaptureScreen(context, view)` 不需要授权，但只能显示 App 自己的界面，不能抓整个手机屏幕。Android 9 及以前的弹窗有「不再显示」可勾，后来系统取消了。【推】
 
-「投屏不再询问」默认关：打开后本 App 随时能录屏而不经系统确认。没有 root 时可以用 adb 执行同一条命令。
+| 做法 | 效果 | root |
+|---|---|---|
+| **只询问一次**（默认开） | 第一次点「开始」，之后停止、再投都不弹窗【验】。App 被关掉、手机重启、系统收回授权后要再点一次 | 不用 |
+| **从不询问**（默认关） | 完全不弹【未】。`adb shell appops set com.wzqvip.glxsscast PROJECT_MEDIA allow`，重装后要再设 | 不用，在电脑上执行一次；有 root 时页面开关直接可用 |
+
+「只询问一次」的实现：Android 14 不允许重复使用同一份授权，但允许给已有的 VirtualDisplay 换 Surface。所以停止投屏时只把 Surface 设为 null（系统显示该屏为 OFF，不再抓内容），保留 MediaProjection 和前台服务；再投时换上新的 Surface。代价是待命期间状态栏投屏图标和一条通知一直在，点「收回授权」即可清掉。拔线、USB 发送失败、切到视频投屏也进入待命。
+
+普通投屏默认选「整个屏幕」【验】。AA 投屏要选「单个应用」，否则息屏遮罩会被抓进画面，所以与普通投屏的授权不通用，换着用时会再问。没有 root 而用 adb 开了「从不询问」时，AA 投屏也会直接得到整个屏幕，此时别用息屏遮罩。
 
 ### 2.3 视频 App 投屏：DLNA 接收端（2026-12-21）
 
@@ -309,7 +309,7 @@ App 在局域网里把自己广播成一台 DLNA 电视（MediaRenderer，名字
 
 原因一：360 行的画面放在更高的解码缓冲里，SurfaceTexture 的矩阵上下各多裁 1 行，画面被拉长（`LcdMath.uncrop` 还原，着色器里限制采样边界）。原因二：缩小 1.5 倍以上时只采一个点，改为四点平均。坐标同时改成高精度。720P 正好缩小一半。
 
-**视频 HUD**（`VideoHud.kt`，页面「HUD」几行）：时间、剩余时长、电量、电压可任选，默认只有右上角时间；可选四个角、三档字号、三档亮度。字号「小」正好落在 16:9 视频的黑边里。和 AA 投屏的 HUD 是两套设置。电量、电压来自系统广播，更新较慢。
+**视频 HUD**（`VideoHud.kt`，页面「HUD」几行）：时间、剩余时长、电量、电压可任选，默认只有右上角时间；可选四个角、三档字号、三档亮度。字号「小」正好落在 16:9 视频的黑边里。与手机投屏共用同一套设置（2.2.3）。电量、电压来自系统广播，更新较慢。
 
 **整屏绿屏（已修）** 【验】：现场抓到帧里全是 RGB(0,136,0)，即 YUV 全 0；声音继续，视频解码 0 fps。原因是 LG G850N 的系统把软件解码器 `c2.android.avc.decoder` 排在硬件前面，它解 B 站 360P 低码率视频时会输出全 0 并卡死。同一视频用 ffmpeg 解正常。改为硬件优先（`c2.qti.avc.decoder`）后，同样的操作 30 fps，连续 8 次拖进度截帧都没有绿屏。日志里的「视频解码器」一行能看到实际用的是哪个。
 

@@ -46,9 +46,6 @@ class Prefs private constructor(ctx: Context) {
         private const val KEY_FSR_INIT = "fsr_initialized"
         // Android Auto 投屏：内容区识别 + HUD 叠加
         private const val KEY_AA_CONTENT = "aa_content"
-        private const val KEY_HUD = "hud_on"
-        private const val KEY_HUD_ALPHA = "hud_alpha"
-        private const val KEY_HUD_POS = "hud_pos"
         private const val KEY_DEBUG_INTENTS = "debug_intents"
 
         @Volatile private var inst: Prefs? = null
@@ -129,25 +126,39 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getInt("dlna_fit", 0)
         set(v) { sp.edit().putInt("dlna_fit", v).apply() }
 
-    /** 视频 HUD 内容（VideoHud 的位掩码），默认只有时间；0 = 关 */
-    var dlnaHudItems: Int
+    /** HUD 内容（VideoHud 的位掩码），默认只有时间；0 = 关 */
+    var hudItems: Int
         get() = sp.getInt("dlna_hud_items", 1)
-        set(v) { sp.edit().putInt("dlna_hud_items", v).apply() }
+        set(v) {
+            val old = hudItems
+            sp.edit().putInt("dlna_hud_items", v).putInt("hud_items_last", if (v != 0) v else if (old != 0) old else 1).apply()
+        }
 
-    /** 视频 HUD 位置：0 右上，1 左上，2 右下，3 左下 */
-    var dlnaHudCorner: Int
+    /** 一键开关 HUD，打开时恢复上次选的内容。返回是否已打开 */
+    fun toggleHud(): Boolean {
+        hudItems = if (hudItems != 0) 0 else sp.getInt("hud_items_last", 1)
+        return hudItems != 0
+    }
+
+    /** HUD 位置：0 右上，1 左上，2 右下，3 左下 */
+    var hudCorner: Int
         get() = sp.getInt("dlna_hud_corner", 0)
         set(v) { sp.edit().putInt("dlna_hud_corner", v).apply() }
 
-    /** 视频 HUD 字号：0 小，1 中，2 大 */
-    var dlnaHudSize: Int
+    /** HUD 字号：0 小，1 中，2 大 */
+    var hudSize: Int
         get() = sp.getInt("dlna_hud_size", 1)
         set(v) { sp.edit().putInt("dlna_hud_size", v).apply() }
 
-    /** 视频 HUD 不透明度（%） */
-    var dlnaHudAlpha: Int
+    /** HUD 不透明度（%） */
+    var hudAlpha: Int
         get() = sp.getInt("dlna_hud_alpha", 100)
         set(v) { sp.edit().putInt("dlna_hud_alpha", v).apply() }
+
+    /** 停止投屏后保留授权，下次不再弹窗（CastService 待命，不用 root） */
+    var castKeepConsent: Boolean
+        get() = sp.getBoolean("cast_keep_consent", true)
+        set(v) { sp.edit().putBoolean("cast_keep_consent", v).apply() }
 
     /** 普通投屏不弹系统确认（CastConsent） */
     var castSkipConfirm: Boolean
@@ -223,21 +234,6 @@ class Prefs private constructor(ctx: Context) {
     var aaContentDetect: Boolean
         get() = sp.getBoolean(KEY_AA_CONTENT, true)
         set(v) { sp.edit().putBoolean(KEY_AA_CONTENT, v).apply() }
-
-    /** HUD 叠加到投屏帧上（默认关：避免遮挡 AA，用户自己开） */
-    var hudOn: Boolean
-        get() = sp.getBoolean(KEY_HUD, false)
-        set(v) { sp.edit().putBoolean(KEY_HUD, v).apply() }
-
-    /** HUD 不透明度 20–100（%） */
-    var hudAlpha: Int
-        get() = sp.getInt(KEY_HUD_ALPHA, 88).coerceIn(20, 100)
-        set(v) { sp.edit().putInt(KEY_HUD_ALPHA, v.coerceIn(20, 100)).apply() }
-
-    /** HUD 版式：0=四角 1=顶部条 2=底部条 */
-    var hudPos: Int
-        get() = sp.getInt(KEY_HUD_POS, 0).coerceIn(0, 2)
-        set(v) { sp.edit().putInt(KEY_HUD_POS, v.coerceIn(0, 2)).apply() }
 
     /**
      * 是否接受 `adb shell am start ... --es cmd <命令>` 这类调试命令。

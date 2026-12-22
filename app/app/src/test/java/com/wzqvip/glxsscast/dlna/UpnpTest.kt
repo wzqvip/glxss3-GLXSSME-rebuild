@@ -111,6 +111,10 @@ class UpnpTest {
         assertEquals("-1:00:00  22:20", VideoHud.text(3, "22:20", 3_600_000, 7, 3973))
         assertEquals("22:20", VideoHud.text(all, "22:20", null, -1, 0))
         assertEquals("", VideoHud.text(0, "22:20", 1, 1, 1))
+        val sensors = VideoHud.CLOCK or VideoHud.LUX or VideoHud.LEVEL
+        assertEquals("↕+3° ↔-12°  80lx  22:20", VideoHud.text(sensors, "22:20", null, 7, 3973, 80, 2.6f, -12.2f))
+        // 传感器没数据：不占位
+        assertEquals("22:20", VideoHud.text(sensors, "22:20", null, 7, 3973))
     }
 
     @Test fun onlyNetworkUris() {

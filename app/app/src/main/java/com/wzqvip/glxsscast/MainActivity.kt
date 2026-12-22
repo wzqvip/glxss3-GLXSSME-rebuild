@@ -312,6 +312,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private var castSkipConfirm by mutableStateOf(false)
+    private var castKeepConsent by mutableStateOf(true)
+    /** 正在申请的授权是不是给 AA 投屏的 */
+    private var pendingSingleApp = false
 
     private val mpLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
@@ -326,6 +329,7 @@ class MainActivity : ComponentActivity() {
                     )
                     putExtra(com.wzqvip.glxsscast.cast.CastService.EXTRA_RESULT_DATA, data)
                     putExtra(com.wzqvip.glxsscast.cast.CastService.EXTRA_MODE, fillMode)
+                    putExtra(com.wzqvip.glxsscast.cast.CastService.EXTRA_SINGLE_APP, pendingSingleApp)
                 }
                 androidx.core.content.ContextCompat.startForegroundService(this, i)
                 status = "投屏已启动"
@@ -543,7 +547,8 @@ class MainActivity : ComponentActivity() {
 
         // ---- 恢复持久化设置 ----
         fillMode = prefs.fillMode.coerceIn(0, 2)
-        castSkipConfirm = prefs.castSkipConfirm
+        castSkipConfirm = prefs.castSkipConfirm || com.wzqvip.glxsscast.cast.CastConsent.isSkipped(this)
+        castKeepConsent = prefs.castKeepConsent
         com.wzqvip.glxsscast.cast.CastService.fillMode = fillMode
         zoom = prefs.zoom
         offsetX = prefs.offsetX
@@ -1677,11 +1682,25 @@ class MainActivity : ComponentActivity() {
 
     /**
      * 申请投屏。默认整个屏幕；[singleApp] = AA 投屏，要让用户选应用。
-     * 开了「投屏不再询问」时先把系统权限调成这一次需要的状态。
+     * 上次的授权还留着（待命）就直接恢复，不弹窗。
+     * 开了「从不询问」时先把系统权限调成这一次需要的状态。
      */
     private fun requestCast(singleApp: Boolean = false) {
+        val svc = com.wzqvip.glxsscast.cast.CastService
+        if (svc.running) {
+            status = "投屏已在运行"
+            return
+        }
+        if (svc.standby && svc.grantSingleApp == singleApp) {
+            castCommand(svc.ACTION_RESUME)
+            status = "投屏已启动（沿用上次授权）"
+            return
+        }
+        pendingSingleApp = singleApp
         launchSafe {
             val consent = com.wzqvip.glxsscast.cast.CastConsent
+            // 权限也可能是用户用 adb 开的：记下来，AA 临时收回后下次还能恢复
+            if (consent.isSkipped(this@MainActivity)) prefs.castSkipConfirm = true
             if (prefs.castSkipConfirm) {
                 withContext(Dispatchers.IO) { consent.setSkipped(this@MainActivity, !singleApp) }
             }
@@ -1693,19 +1712,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun castCommand(action: String) {
+        try {
+            startService(
+                Intent(this, com.wzqvip.glxsscast.cast.CastService::class.java).setAction(action)
+                    .putExtra(com.wzqvip.glxsscast.cast.CastService.EXTRA_MODE, fillMode)
+            )
+        } catch (t: Throwable) {
+            Oplog.logf("CAST", "%s 失败 %s: %s", action, t.javaClass.simpleName, t.message)
+        }
+    }
+
     private fun setSkipConfirm(on: Boolean) {
         launchSafe {
             val ok = withContext(Dispatchers.IO) {
                 com.wzqvip.glxsscast.cast.CastConsent.setSkipped(this@MainActivity, on)
             }
-            // 关闭时即使没有 root 也记为关；此时系统权限可能还在，所以按实际结果提示
-            val now = on && ok
+            // 以系统里的实际状态为准：没有 root 时开关都改不动
+            val now = com.wzqvip.glxsscast.cast.CastConsent.isSkipped(this@MainActivity)
             prefs.castSkipConfirm = now
             castSkipConfirm = now
             status = when {
                 ok && on -> "投屏不再询问，直接投整个屏幕"
                 ok -> "投屏前会先询问"
-                else -> "没有 root 权限，改不了（请在 root 管理器里允许本 App）"
+                else -> "没有 root，改不了。可以在电脑上用 adb 执行下面那条命令"
             }
         }
     }
@@ -2032,9 +2062,8 @@ class MainActivity : ComponentActivity() {
         )
         // 同一帧姿态喂给投屏 HUD 叠加层（息屏/后台时 HID 仍在跑 → 眼镜上的水平仪继续动）
         try {
-            com.wzqvip.glxsscast.cast.CastHud.pushPose(
-                pitch, roll, dx / denom, dy / denom, r.lux
-            )
+            // 有重力就不可能三轴全 0：那是传感器没出数据，别把 0 当读数显示
+            if (rawMag > 0f) com.wzqvip.glxsscast.dlna.VideoHud.pushPose(pitch, roll, r.lux)
         } catch (t: Throwable) {
             Oplog.logf("CAST", "HUD pushPose 异常 %s", t.javaClass.simpleName)
         }
@@ -2738,9 +2767,36 @@ class MainActivity : ComponentActivity() {
                     ) { Text("开始投屏（整个屏幕）") }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("投屏不再询问", style = MaterialTheme.typography.bodyMedium)
+                            Text("只询问一次", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "需要 root。开启后本 App 随时能录屏，不再弹系统确认；AA 投屏仍会让你选应用",
+                                if (com.wzqvip.glxsscast.cast.CastService.standby) {
+                                    "授权保留中，现在没有录屏。再点投屏会直接开始"
+                                } else {
+                                    "停止投屏后保留授权，下次直接投，不用 root。App 被关掉或手机重启后要再确认一次"
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        if (com.wzqvip.glxsscast.cast.CastService.standby) {
+                            androidx.compose.material3.TextButton(onClick = {
+                                castCommand(com.wzqvip.glxsscast.cast.CastService.ACTION_RELEASE)
+                                status = "已收回投屏授权，下次会再询问"
+                            }) { Text("收回授权") }
+                        }
+                        Switch(checked = castKeepConsent, onCheckedChange = {
+                            castKeepConsent = it
+                            prefs.castKeepConsent = it
+                            if (!it && com.wzqvip.glxsscast.cast.CastService.standby) {
+                                castCommand(com.wzqvip.glxsscast.cast.CastService.ACTION_RELEASE)
+                            }
+                        })
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("从不询问", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "开启后本 App 随时能录屏，不再弹系统确认。要 root，或在电脑上执行一次：\n" +
+                                    "adb shell appops set $packageName PROJECT_MEDIA allow",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -2764,6 +2820,9 @@ class MainActivity : ComponentActivity() {
 
                     // 视频 App 投屏：DLNA 接收端
                     com.wzqvip.glxsscast.dlna.DlnaSection()
+
+                    // 手机投屏和视频投屏共用的 HUD
+                    com.wzqvip.glxsscast.dlna.HudSection()
 
                     // AA / 单应用投屏：设置指导 + 息屏（黑屏+亮度0）+ 抓帧取证
                     com.wzqvip.glxsscast.cast.AaCastSection { status = it }

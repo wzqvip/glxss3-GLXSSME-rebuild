@@ -2,9 +2,10 @@ package com.wzqvip.glxsscast.dlna
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -13,6 +14,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,6 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.wzqvip.glxsscast.settings.Prefs
 import com.wzqvip.glxsscast.uvc.ChoiceRow
+import kotlinx.coroutines.delay
 
 /** 「视频 App 投屏（DLNA）」：总开关 + 正在播放的控制 */
 @Composable
@@ -62,7 +65,6 @@ fun DlnaSection() {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            HudSettings()
         }
         if (ui.title.isNotEmpty()) {
             Text("${ui.state} · ${ui.title}", style = MaterialTheme.typography.bodySmall, maxLines = 2)
@@ -90,26 +92,41 @@ fun DlnaSection() {
     }
 }
 
-/** 视频上的常驻小字：显示什么、放哪、多大、多亮。改了立即生效。 */
+/** 眼镜画面上的常驻小字：手机投屏和视频投屏共用。改了半秒内生效。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HudSettings() {
+fun HudSection() {
     val p = Prefs.get(LocalContext.current)
-    var items by remember { mutableStateOf(p.dlnaHudItems) }
-    var corner by remember { mutableStateOf(p.dlnaHudCorner) }
-    var size by remember { mutableStateOf(p.dlnaHudSize) }
-    var alpha by remember { mutableStateOf(p.dlnaHudAlpha) }
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("HUD", Modifier.width(56.dp), style = MaterialTheme.typography.bodySmall)
-        VideoHud.ITEMS.forEach { (bit, name) ->
-            FilterChip(items and bit != 0, onClick = { items = items xor bit; p.dlnaHudItems = items }, label = { Text(name) })
+    var items by remember { mutableStateOf(p.hudItems) }
+    var corner by remember { mutableStateOf(p.hudCorner) }
+    var size by remember { mutableStateOf(p.hudSize) }
+    var alpha by remember { mutableStateOf(p.hudAlpha) }
+    // 通知栏也能开关 HUD，跟着刷新
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            items = p.hudItems
         }
     }
-    if (items != 0) {
-        ChoiceRow("位置", VideoHud.CORNERS, corner) { corner = it; p.dlnaHudCorner = it }
-        ChoiceRow("字号", VideoHud.SIZES, size) { size = it; p.dlnaHudSize = it }
-        ChoiceRow("亮度", listOf("淡", "中", "亮"), VideoHud.ALPHAS.indexOf(alpha)) {
-            alpha = VideoHud.ALPHAS[it]
-            p.dlnaHudAlpha = alpha
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("HUD（手机投屏和视频投屏共用）", style = MaterialTheme.typography.bodyMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            VideoHud.ITEMS.forEach { (bit, name) ->
+                FilterChip(items and bit != 0, onClick = { items = items xor bit; p.hudItems = items }, label = { Text(name) })
+            }
+        }
+        Text(
+            "全不选 = 不显示。「剩余」只在放视频时有；「光照」「水平」来自眼镜传感器，要先启动 HID",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (items != 0) {
+            ChoiceRow("位置", VideoHud.CORNERS, corner) { corner = it; p.hudCorner = it }
+            ChoiceRow("字号", VideoHud.SIZES, size) { size = it; p.hudSize = it }
+            ChoiceRow("亮度", listOf("淡", "中", "亮"), VideoHud.ALPHAS.indexOf(alpha)) {
+                alpha = VideoHud.ALPHAS[it]
+                p.hudAlpha = alpha
+            }
         }
     }
 }

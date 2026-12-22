@@ -27,6 +27,9 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.WindowManager
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.wzqvip.glxsscast.diag.Oplog
 import com.wzqvip.glxsscast.lcd.LcdControl
@@ -70,6 +73,12 @@ class CastService : Service() {
         const val ACTION_DUMP_FRAME = "com.wzqvip.glxsscast.DUMP_FRAME"
         /** 通知栏「HUD」：HUD 叠加开关（不用回 App，也不用退出息屏） */
         const val ACTION_TOGGLE_HUD = "com.wzqvip.glxsscast.TOGGLE_HUD"
+        /** 从待命恢复投屏，不用再申请授权 */
+        const val ACTION_RESUME = "com.wzqvip.glxsscast.RESUME"
+        /** 结束待命，把授权还给系统 */
+        const val ACTION_RELEASE = "com.wzqvip.glxsscast.RELEASE"
+        /** 这次授权是给 AA 投屏的（用户选了单个应用） */
+        const val EXTRA_SINGLE_APP = "single_app"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_MODE = "mode"
@@ -98,8 +107,18 @@ class CastService : Service() {
         private const val RC_OPEN = 2003
         private const val RC_BLACKOUT = 2004
         private const val RC_HUD = 2005
+        private const val RC_RESUME = 2006
+        private const val RC_RELEASE = 2007
 
         @Volatile var running = false; private set
+
+        /**
+         * 待命：已停止投屏，但授权还留着，可以直接 [ACTION_RESUME]。
+         * 此时 VirtualDisplay 没有 Surface，系统不会往里画任何内容。
+         */
+        var standby by mutableStateOf(false); private set
+        /** 手上的授权是不是给 AA 投屏的 */
+        @Volatile var grantSingleApp = false; private set
         @Volatile var frames = 0L; private set
         @Volatile var fps = 0f; private set
         @Volatile var lastError = ""; private set
@@ -256,12 +275,9 @@ class CastService : Service() {
         offsetX = prefs.offsetX
         offsetY = prefs.offsetY
         flip180 = prefs.flip180
-        // AA 内容区识别 + HUD 叠加（服务可能先于 Activity 起来）
+        // AA 内容区识别（服务可能先于 Activity 起来）
         aaContent = prefs.aaContentDetect
         content.enabled = aaContent
-        CastHud.enabled = prefs.hudOn
-        CastHud.alphaPct = prefs.hudAlpha
-        CastHud.position = prefs.hudPos
         registerDetachReceiver()
     }
 
@@ -290,9 +306,9 @@ class CastService : Service() {
                     if (dev != null && dev.vendorId != UsbLink.VID) return
                     Oplog.logf("CAST", "USB detach(dev=%s) → stop casting", dev?.deviceName ?: "null")
                     if (detachCleanup.compareAndSet(false, true)) {
-                        stopCasting()
+                        stopCasting(keep = true)
                         try {
-                            stopSelf()
+                            if (!standby) stopSelf()
                         } catch (ignored: Throwable) {
                         }
                     }
@@ -322,8 +338,21 @@ class CastService : Service() {
         try {
             when (intent?.action) {
                 ACTION_STOP -> {
+                    stopCasting(keep = true)
+                    if (!standby) stopSelf()
+                }
+                ACTION_RELEASE -> {
                     stopCasting()
                     stopSelf()
+                }
+                ACTION_RESUME -> {
+                    if (standby) {
+                        if (intent.hasExtra(EXTRA_MODE)) fillMode = intent.getIntExtra(EXTRA_MODE, fillMode)
+                        resumeCasting()
+                    } else if (!running) {
+                        lastError = "授权已失效，请重新点「开始投屏」"
+                        stopSelf()
+                    }
                 }
                 ACTION_SET_MODE -> {
                     // 通知栏「画面模式」不传 EXTRA_MODE → 循环 适应 → 裁剪 → 拉伸 → 适应
@@ -338,7 +367,7 @@ class CastService : Service() {
                     Prefs.get(this).fillMode = m
                     lastError = "画面模式: ${modeName(m)}"
                     updateNotification()
-                    if (!running) stopSelf()
+                    if (!running && !standby) stopSelf()
                 }
                 ACTION_RESYNC -> {
                     // 手动重新按当前屏幕方向适配抓取尺寸（DisplayListener 漏掉时兜底）
@@ -369,16 +398,11 @@ class CastService : Service() {
                 }
                 ACTION_TOGGLE_HUD -> {
                     // 通知栏一键开关叠加层：开着 AA + 息屏时不用退出黑屏就能切
-                    CastHud.enabled = !CastHud.enabled
+                    val on = Prefs.get(this).toggleHud()
                     CastHud.reset()
-                    Prefs.get(this).hudOn = CastHud.enabled
-                    lastError = if (CastHud.enabled) {
-                        "HUD 叠加: 开（${CastHud.layoutName}）"
-                    } else {
-                        "HUD 叠加: 关"
-                    }
+                    lastError = if (on) "HUD: 开" else "HUD: 关"
                     updateNotification()
-                    if (!running) stopSelf()
+                    if (!running && !standby) stopSelf()
                 }
                 ACTION_START -> {
                     val code = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
@@ -395,6 +419,9 @@ class CastService : Service() {
                         stopSelf()
                         return START_NOT_STICKY
                     }
+                    // 拿到新授权：先放掉待命的旧授权，免得系统停掉它时把新的一起带走
+                    if (standby) releaseProjection()
+                    grantSingleApp = intent.getBooleanExtra(EXTRA_SINGLE_APP, false)
                     if (data != null) startCasting(code, data) else lastError = "缺少投影授权数据"
                     if (!running) {
                         // 启动失败（USB 没连上 / MediaProjection 拿不到 / 管线创建失败…）：
@@ -430,6 +457,8 @@ class CastService : Service() {
         val rc = when (action) {
             ACTION_STOP -> RC_STOP
             ACTION_TOGGLE_HUD -> RC_HUD
+            ACTION_RESUME -> RC_RESUME
+            ACTION_RELEASE -> RC_RELEASE
             else -> RC_MODE
         }
         return PendingIntent.getService(
@@ -453,6 +482,25 @@ class CastService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         fun icon(id: Int): Icon = Icon.createWithResource(this, id)
+        if (standby) {
+            return Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("GLXSS3 Cast · 投屏已停止，授权保留")
+                .setContentText("现在没有录屏。点「继续投屏」不用再确认")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .setContentIntent(openApp)
+                .addAction(
+                    Notification.Action.Builder(
+                        icon(android.R.drawable.ic_media_play), "继续投屏", pending(ACTION_RESUME)
+                    ).build()
+                )
+                .addAction(
+                    Notification.Action.Builder(
+                        icon(android.R.drawable.ic_menu_close_clear_cancel), "收回授权", pending(ACTION_RELEASE)
+                    ).build()
+                )
+                .build()
+        }
         val blackoutPi = PendingIntent.getActivity(
             this, RC_BLACKOUT,
             Intent(this, BlackoutActivity::class.java)
@@ -470,7 +518,7 @@ class CastService : Service() {
                     append(" · 息屏中")
                 }
                 if (contentDesc.isNotEmpty()) append(" · AA 内容 ").append(contentDesc)
-                if (CastHud.enabled) append(" · HUD ").append(CastHud.layoutName)
+                if (Prefs.get(this@CastService).hudItems != 0) append(" · HUD")
             }
         }
         return Notification.Builder(this, CHANNEL_ID)
@@ -502,7 +550,7 @@ class CastService : Service() {
                 // HUD 叠加开关：息屏/后台时不用回 App 也能切（第 4 个动作，展开通知可见）
                 Notification.Action.Builder(
                     icon(android.R.drawable.ic_menu_info_details),
-                    if (CastHud.enabled) "HUD 关" else "HUD 开",
+                    if (Prefs.get(this).hudItems != 0) "HUD 关" else "HUD 开",
                     pending(ACTION_TOGGLE_HUD)
                 ).build()
             )
@@ -511,7 +559,7 @@ class CastService : Service() {
 
     /** 模式切换后刷新通知文案 */
     private fun updateNotification() {
-        if (!running) return
+        if (!running && !standby) return
         runCatching {
             getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification())
         }
@@ -587,38 +635,7 @@ class CastService : Service() {
             fillMode = fillMode
             return
         }
-        // 新一轮投屏允许 detach 收尾再次触发
-        detachCleanup.set(false)
-        if (!usb.isOpen) {
-            // 设备可能刚重枚举（03E7→2E09）或已被拔：openDevice/claim 在部分 ROM 上会抛
-            val dev = try {
-                usb.findDevice()
-            } catch (t: Throwable) {
-                Oplog.logf("CAST", "findDevice 异常 %s: %s", t.javaClass.simpleName, t.message)
-                null
-            }
-            val opened = if (dev == null) {
-                false
-            } else {
-                try {
-                    usb.open(dev)
-                } catch (t: Throwable) {
-                    Oplog.logf("CAST", "usb.open 异常 %s: %s", t.javaClass.simpleName, t.message)
-                    false
-                }
-            }
-            if (!opened) {
-                lastError = "USB 未连接（找不到 0x2E09:0x0030 或打开失败）"
-                Oplog.log("CAST", "start aborted: USB not open / device not found")
-                return
-            }
-        }
-        Oplog.logf("CAST", "start requested mode=%d usb=%b", fillMode, usb.isOpen)
-        try {
-            usb.connection?.let { LcdControl.setDisplayMode(it, 2) }
-        } catch (t: Throwable) {
-            Oplog.logf("CAST", "setDisplayMode(2) 异常 %s: %s", t.javaClass.simpleName, t.message)
-        }
+        if (!prepareUsb()) return
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val mp = try {
@@ -644,7 +661,56 @@ class CastService : Service() {
             return
         }
         projection = mp
+        begin()
+    }
 
+    /** 从待命恢复：沿用原来的 MediaProjection 和 VirtualDisplay，只换新的 Surface */
+    private fun resumeCasting() {
+        if (running || !prepareUsb()) return
+        standby = false
+        begin()
+        if (!running) stopSelf()
+    }
+
+    /** 打开 USB 并切到投屏显示模式 */
+    private fun prepareUsb(): Boolean {
+        // 新一轮投屏允许 detach 收尾再次触发
+        detachCleanup.set(false)
+        if (!usb.isOpen) {
+            // 设备可能刚重枚举（03E7→2E09）或已被拔：openDevice/claim 在部分 ROM 上会抛
+            val dev = try {
+                usb.findDevice()
+            } catch (t: Throwable) {
+                Oplog.logf("CAST", "findDevice 异常 %s: %s", t.javaClass.simpleName, t.message)
+                null
+            }
+            val opened = if (dev == null) {
+                false
+            } else {
+                try {
+                    usb.open(dev)
+                } catch (t: Throwable) {
+                    Oplog.logf("CAST", "usb.open 异常 %s: %s", t.javaClass.simpleName, t.message)
+                    false
+                }
+            }
+            if (!opened) {
+                lastError = "USB 未连接（找不到 0x2E09:0x0030 或打开失败）"
+                Oplog.log("CAST", "start aborted: USB not open / device not found")
+                return false
+            }
+        }
+        Oplog.logf("CAST", "start requested mode=%d usb=%b", fillMode, usb.isOpen)
+        try {
+            usb.connection?.let { LcdControl.setDisplayMode(it, 2) }
+        } catch (t: Throwable) {
+            Oplog.logf("CAST", "setDisplayMode(2) 异常 %s: %s", t.javaClass.simpleName, t.message)
+        }
+        return true
+    }
+
+    /** 已有授权和 USB：建抓屏管线并开始发帧 */
+    private fun begin() {
         val ht = HandlerThread("cast").also { it.start() }
         thread = ht
         handler = Handler(ht.looper)
@@ -686,7 +752,7 @@ class CastService : Service() {
         Log.i(TAG, "casting started mode=$fillMode capture=${captureW}x$captureH")
     }
 
-    /** 按当前屏幕方向创建 ImageReader + VirtualDisplay（只在开始投屏时调用一次） */
+    /** 按当前屏幕方向创建 ImageReader + VirtualDisplay；从待命恢复时沿用已有的 VirtualDisplay */
     private fun createPipeline() {
         val mp = projection ?: throw IllegalStateException("no projection")
         val hd = handler ?: throw IllegalStateException("no handler")
@@ -699,6 +765,12 @@ class CastService : Service() {
         val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         reader.setOnImageAvailableListener({ r -> onFrame(r) }, hd)
+        virtualDisplay?.let { vd ->
+            vd.resize(captureW, captureH, 1)
+            vd.setSurface(reader.surface)
+            Log.i(TAG, "pipeline resumed ${captureW}x$captureH mode=$fillMode")
+            return
+        }
         virtualDisplay = mp.createVirtualDisplay(
             "glxss-cast-$fillMode",
             captureW, captureH, 1,
@@ -797,12 +869,22 @@ class CastService : Service() {
         Log.i(TAG, "capture resized ${nw}x$nh (screen ${sw}x$sh)")
     }
 
-    private fun destroyPipeline() {
+    private fun releaseProjection() {
+        standby = false
         try {
             virtualDisplay?.release()
         } catch (_: Exception) {
         }
         virtualDisplay = null
+        try {
+            projection?.unregisterCallback(projectionCallback)
+            projection?.stop()
+        } catch (_: Throwable) {
+        }
+        projection = null
+    }
+
+    private fun closeReader() {
         try {
             imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
@@ -832,7 +914,7 @@ class CastService : Service() {
                     Oplog.log("CAST", "onFrame: USB 已关闭 → 停止投屏")
                     Handler(mainLooper).post {
                         lastError = "投屏已停止：USB 设备已断开"
-                        stopCasting()
+                        stopCasting(keep = true)
                     }
                 }
                 return
@@ -863,7 +945,7 @@ class CastService : Service() {
             )
 
             // HUD 叠加：映射完之后、180° 翻转之前画（叠加层与 AA 同方向）。
-            CastHud.compose(dst)
+            CastHud.compose(this, dst)
 
             // 180° 软件翻转：映射后再做一次扫描顺序反转（目标行/列都反），
             // 对三种画面模式和任意抓取尺寸都等价，且不需要重启投屏。
@@ -936,7 +1018,7 @@ class CastService : Service() {
                     Oplog.dumpCrash("cast_lcd_send_fail(streak=$sendFailStreak)")
                     Handler(mainLooper).post {
                         lastError = "投屏已停止：连续 $sendFailStreak 帧 USB 发送失败"
-                        stopCasting()
+                        stopCasting(keep = true)
                     }
                 }
             }
@@ -1042,11 +1124,16 @@ class CastService : Service() {
      * `controlTransfer` 最长阻塞 2s，且设备可能已经拔掉会抛异常；
      * 以前这段直接在主线程跑，detach/停止投屏时就可能闪退或 ANR。
      */
-    private fun stopCasting() {
+    /** [keep] = 用户开了「只询问一次」时保留授权进入待命；出错、系统收回授权时用 false */
+    private fun stopCasting(keep: Boolean = false) {
         try {
+            if (keep && standby) return
             val wasRunning = running
             running = false
-            Oplog.logf("CAST", "stop (was=%b frames=%d)", wasRunning, frames)
+            // 抓到全黑 = 选错了抓取对象，这份授权留着没用；系统已免询问时也不必留
+            val hold = keep && wasRunning && projection != null && virtualDisplay != null &&
+                blackoutWarning.isEmpty() && Prefs.get(this).castKeepConsent && !CastConsent.isSkipped(this)
+            Oplog.logf("CAST", "stop (was=%b frames=%d) 保留授权=%b", wasRunning, frames, hold)
             try {
                 val dl = displayListener
                 if (dl != null) {
@@ -1055,13 +1142,15 @@ class CastService : Service() {
             } catch (_: Throwable) {
             }
             displayListener = null
-            destroyPipeline()
-            try {
-                projection?.unregisterCallback(projectionCallback)
-                projection?.stop()
-            } catch (_: Throwable) {
+            val held = hold && try {
+                virtualDisplay?.setSurface(null)
+                true
+            } catch (t: Throwable) {
+                Oplog.logf("CAST", "进入待命失败 %s", t.message)
+                false
             }
-            projection = null
+            if (held) standby = true else releaseProjection()
+            closeReader()
             captureDesc = ""
             content.reset()
             contentDesc = ""
@@ -1093,9 +1182,13 @@ class CastService : Service() {
                     }
                 }, "CastLcdOff").apply { isDaemon = true }.start()
             }
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } catch (_: Throwable) {
+            if (held) {
+                updateNotification()
+            } else {
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Throwable) {
+                }
             }
         } catch (t: Throwable) {
             Oplog.logf("CAST", "stopCasting 异常 %s: %s", t.javaClass.simpleName, t.message)
