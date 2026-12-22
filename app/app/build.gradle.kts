@@ -30,6 +30,8 @@ android {
         jvmTarget = "17"
         freeCompilerArgs += listOf("-opt-in=androidx.compose.material3.ExperimentalMaterial3Api")
     }
+    // 单元测试里的 android.util.Log 等返回默认值
+    testOptions { unitTests.isReturnDefaultValues = true }
     buildFeatures {
         compose = true
         // Oplog 的 crash 头要带 versionName/versionCode（AGP 8 默认不生成 BuildConfig）
@@ -45,5 +47,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.13.1")
+    // DLNA 接收端的播放器（MP4 / FLV / HLS / DASH）
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
     testImplementation("junit:junit:4.13.2")
 }

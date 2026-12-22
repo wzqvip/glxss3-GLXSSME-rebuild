@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import android.os.SystemClock
 import com.wzqvip.glxsscast.cast.CastService
 import com.wzqvip.glxsscast.diag.Oplog
+import com.wzqvip.glxsscast.dlna.DlnaService
 import com.wzqvip.glxsscast.lcd.LcdControl
 import com.wzqvip.glxsscast.lcd.LcdProtocol
 import com.wzqvip.glxsscast.usb.UsbLink
@@ -104,7 +105,7 @@ class CameraHudOut(
         var fails = 0
         try {
             while (running) {
-                if (!CastService.running) {
+                if (!CastService.running && !DlnaService.showing) {
                     val s = state()
                     val key: Any = if (showInfo) s to LcdProtocol.flip180 else "blank"
                     val now = SystemClock.elapsedRealtime()

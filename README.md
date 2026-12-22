@@ -51,6 +51,7 @@
 | LCD 控制 | ✅ | 亮度、屏开关、显示模式、roll、状态查询、EEPROM 读取、真实固件版本（`0xA1/0x17`，原厂是硬编码） |
 | UVC 摄像头 | ✅ | 纯 Kotlin 实现，YV12/MJPEG，640×480 @25fps，内嵌预览 + 拍照 |
 | **摄像头变焦** | **🚧 进行中** | 「3x 无损」为数码裁切（非光学）；UVC `CT_ZOOM_ABSOLUTE` 真机验证中 |
+| 视频 App 投屏（DLNA） | ✅ | 视频 App 点「投屏」选「GLXSS3 眼镜」，同一台手机也行；可拖进度、可真息屏；实测 24fps 片源上屏 24.0fps |
 | 录像 | ✅ | H.264/MP4，投屏或 UVC 源；实测 30s / 899 帧 / 0 丢帧 |
 | 音频 | ✅ | 48kHz；强制 USB 麦克风、音量控制、RMS/采样率实测、双向通话 |
 | HID / IMU | ✅ | 28B 全解：Fn 按键（单击/长按）、lux、罗盘、加速度、陀螺、af/caf、温度；300ms 轮询 |
@@ -105,6 +106,7 @@ app/          我们自己的 Android App（Kotlin + Compose）
   usb/        USB 连接、固件加载、HID
   lcd/        LCD 协议与亮度/开关控制
   cast/       投屏服务（MediaProjection → USB）
+  dlna/       DLNA 接收端（视频 App 投屏 → 解码 → USB）
   uvc/        UVC 摄像头（纯 Kotlin）
 code/         PC 端协议验证脚本
 docs/         分析笔记与各子系统章节

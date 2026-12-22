@@ -6,6 +6,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- DLNA 接收端：局域网发现 / 控制、拉视频流、息屏播放 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- UVC 设备（眼镜摄像头）需要 CAMERA 权限才会授予 USB 访问 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- 眼镜麦克风（UAC）录音 -->
@@ -18,6 +25,7 @@
         android:allowBackup="true"
         android:label="GLXSS3 Cast"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <!-- configChanges：转屏/深色模式/分屏等不重建 Activity（Compose 自己会按新配置重组）。
@@ -43,6 +51,11 @@
             android:name=".cast.CastService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".dlna.DlnaService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- 息屏遮罩：全屏纯黑 + 窗口亮度 0。只在「单个应用」抓取时用，否则黑遮罩会被一起抓走。
              screenOrientation="locked"：不把显示方向从横屏掰回竖屏（否则被抓的 App 会 resize）。 -->

@@ -557,6 +557,8 @@ class MainActivity : ComponentActivity() {
         debugIntents = prefs.debugIntents
         hidClickAction = HidAction.from(prefs.hidClickAction)
         hidLongAction = HidAction.from(prefs.hidLongAction)
+        if (prefs.dlnaOn) runCatching { com.wzqvip.glxsscast.dlna.DlnaService.start(this) }
+            .onFailure { Oplog.logf("DLNA", "自动启动失败 %s", it.message) }
         hidMode = if (prefs.hidMode == "interrupt") HidSensor.Mode.INTERRUPT else HidSensor.Mode.POLL
         accFsr = prefs.accFsr
         gyroFsr = prefs.gyroFsr
@@ -1477,7 +1479,7 @@ class MainActivity : ComponentActivity() {
     /** 眼镜显示关：发一帧黑并切到模式 2。留在模式 1 的话固件会自己把摄像头画面送上屏 */
     private fun blankGlasses() {
         val c = usb.connection ?: return
-        if (com.wzqvip.glxsscast.cast.CastService.running) return
+        if (com.wzqvip.glxsscast.cast.CastService.running || com.wzqvip.glxsscast.dlna.DlnaService.showing) return
         usb.sendFrame(LcdProtocol.frame(LcdProtocol.solid(0, 0, 0)))
         LcdControl.setDisplayMode(c, 2)
     }
@@ -1485,7 +1487,7 @@ class MainActivity : ComponentActivity() {
     /** 开摄像头 / 换档的 vendor 前置命令会把显示模式切成 1，按当前用途改回来（IO 线程） */
     private fun restoreDisplayMode() {
         val c = usb.connection ?: return
-        val casting = com.wzqvip.glxsscast.cast.CastService.running
+        val casting = com.wzqvip.glxsscast.cast.CastService.running || com.wzqvip.glxsscast.dlna.DlnaService.showing
         if (!casting && uvcGlasses == GLASSES_OFF) {
             blankGlasses()
         } else {
@@ -1889,6 +1891,11 @@ class MainActivity : ComponentActivity() {
     /** 按键事件（已在主线程）：按配置执行动作 */
     private fun handleHidEvent(e: HidSensor.Event) {
         try {
+            // 正在放投过来的视频：单击固定是暂停 / 继续
+            if (e is HidSensor.Event.Click && com.wzqvip.glxsscast.dlna.DlnaService.togglePlay()) {
+                Oplog.log("HID", "button Click → dlna play/pause")
+                return
+            }
             val action = when (e) {
                 is HidSensor.Event.Click -> hidClickAction
                 is HidSensor.Event.LongPress -> hidLongAction
@@ -2722,6 +2729,9 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
+
+                    // 视频 App 投屏：DLNA 接收端
+                    com.wzqvip.glxsscast.dlna.DlnaSection()
 
                     // AA / 单应用投屏：设置指导 + 息屏（黑屏+亮度0）+ 抓帧取证
                     com.wzqvip.glxsscast.cast.AaCastSection { status = it }

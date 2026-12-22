@@ -3,6 +3,7 @@ package com.wzqvip.glxsscast.uvc
 import android.os.SystemClock
 import com.wzqvip.glxsscast.cast.CastService
 import com.wzqvip.glxsscast.diag.Oplog
+import com.wzqvip.glxsscast.dlna.DlnaService
 import com.wzqvip.glxsscast.lcd.LcdControl
 import com.wzqvip.glxsscast.lcd.LcdProtocol
 import com.wzqvip.glxsscast.usb.UsbLink
@@ -85,7 +86,7 @@ class CameraLcdOut(private val usb: UsbLink) : CameraGl.RgbaSink {
 
     /** GL 线程：到时间且上一帧发完了才要（否则连读回都省掉） */
     override fun wantsFrame(srcW: Int, srcH: Int): Boolean {
-        if (!running || CastService.running) return false
+        if (!running || CastService.running || DlnaService.showing) return false
         sourcePixels = srcW * srcH
         val minGap = if (sourcePixels >= 1280 * 720) MIN_INTERVAL_HIRES_MS else MIN_INTERVAL_MS
         if (SystemClock.elapsedRealtime() - lastAt < minGap) return false
@@ -98,7 +99,7 @@ class CameraLcdOut(private val usb: UsbLink) : CameraGl.RgbaSink {
 
     /** GL 线程：拷一份帧，通知发送线程 */
     override fun onRgba(buf: ByteBuffer, width: Int, height: Int) {
-        if (!running || CastService.running) return
+        if (!running || CastService.running || DlnaService.showing) return
         if (width != LcdProtocol.WIDTH || height != LcdProtocol.HEIGHT) return
         if (!sending.compareAndSet(false, true)) {
             framesSkipped++

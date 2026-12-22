@@ -1,0 +1,70 @@
+package com.wzqvip.glxsscast.dlna
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.wzqvip.glxsscast.settings.Prefs
+
+/** 「视频 App 投屏（DLNA）」：总开关 + 正在播放的控制 */
+@Composable
+fun DlnaSection() {
+    val ctx = LocalContext.current
+    val ui = DlnaService.ui
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("视频 App 投屏（DLNA）", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (!ui.running) "打开后，视频 App 的「投屏」列表里会出现「${DlnaService.NAME}」，可以就在这台手机上投"
+                    else if (ui.address.isEmpty()) "没有局域网：请连 Wi-Fi 或打开热点"
+                    else "${if (ui.title.isEmpty()) "等待投屏" else "正在投屏"} · ${ui.address} · 同一局域网的设备都能投过来",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(checked = ui.running, onCheckedChange = {
+                Prefs.get(ctx).dlnaOn = it
+                if (it) DlnaService.start(ctx) else DlnaService.stop(ctx)
+            })
+        }
+        if (ui.title.isNotEmpty()) {
+            Text("${ui.state} · ${ui.title}", style = MaterialTheme.typography.bodySmall, maxLines = 2)
+            var drag by remember { mutableStateOf<Float?>(null) }
+            if (ui.durMs > 0) Slider(
+                value = (drag ?: (ui.posMs.toFloat() / ui.durMs)).coerceIn(0f, 1f),
+                onValueChange = { drag = it },
+                onValueChangeFinished = {
+                    drag?.let { DlnaService.seekTo((it * ui.durMs).toLong()) }
+                    drag = null
+                }
+            )
+            Text(
+                "${Upnp.time(drag?.let { (it * ui.durMs).toLong() } ?: ui.posMs)} / ${Upnp.time(ui.durMs)} · 可以息屏；启动 HID 后 Fn 单击 = 暂停 / 继续",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { DlnaService.togglePlay() }, Modifier.weight(1f)) {
+                    Text(if (ui.state == "已暂停") "继续" else "暂停")
+                }
+                OutlinedButton(onClick = { DlnaService.stopPlayback() }, Modifier.weight(1f)) { Text("停止") }
+            }
+        }
+        if (ui.error.isNotEmpty()) Text("⚠ ${ui.error}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    }
+}

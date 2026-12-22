@@ -47,6 +47,10 @@ class DebugReceiver : BroadcastReceiver() {
             val app = context.applicationContext
             when (cmd) {
                 "oplog_dump" -> Oplog.dumpCrash(intent.getStringExtra("reason") ?: "manual")
+                "dlna_on" -> com.wzqvip.glxsscast.dlna.DlnaService.start(app)
+                "dlna_off" -> com.wzqvip.glxsscast.dlna.DlnaService.stop(app)
+                "dlna_dump" -> com.wzqvip.glxsscast.dlna.DlnaService.dump(java.io.File(app.getExternalFilesDir(null), "dlna.png"))
+                "dlna_toggle" -> com.wzqvip.glxsscast.dlna.DlnaService.togglePlay()
                 "stats" -> ExpHarness.writeStats(app)
                 "sensors" -> bg("ExpSensors") { Log.i(TAG, ExpHarness.enableSensors(app)) }
                 "xu_on" -> bg("ExpXu") { Log.i(TAG, ExpHarness.xuSwitch(app, true)) }

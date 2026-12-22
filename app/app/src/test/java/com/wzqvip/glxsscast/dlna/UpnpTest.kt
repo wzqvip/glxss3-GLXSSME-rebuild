@@ -1,0 +1,111 @@
+package com.wzqvip.glxsscast.dlna
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.Socket
+import java.net.URL
+import javax.xml.parsers.DocumentBuilderFactory
+
+class UpnpTest {
+    private fun parse(xml: String) =
+        DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xml.byteInputStream())
+
+    @Test fun descriptionsAreWellFormed() {
+        val d = parse(Upnp.description("眼镜 <A&B>", "u-1"))
+        assertEquals("眼镜 <A&B>", d.getElementsByTagName("friendlyName").item(0).textContent)
+        for (s in Upnp.SERVICES) {
+            val x = parse(Upnp.scpd(s))
+            val names = x.getElementsByTagName("stateVariable")
+            assertTrue(names.length > 0)
+        }
+    }
+
+    @Test fun argToleratesUnescapedAmpersandAndPrefix() {
+        val b = "<u:SetAVTransportURI><InstanceID>0</InstanceID><CurrentURI>http://a/b.mp4?x=1&y=2&amp;z=3</CurrentURI>" +
+            "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;dc:title&gt;甲 &amp;amp; 乙&lt;/dc:title&gt;" +
+            "&lt;res protocolInfo=&quot;http-get:*:video/mp4:*&quot;&gt;&lt;/res&gt;</CurrentURIMetaData></u:SetAVTransportURI>"
+        assertEquals("http://a/b.mp4?x=1&y=2&z=3", Upnp.arg(b, "CurrentURI"))
+        val meta = Upnp.arg(b, "CurrentURIMetaData")
+        assertEquals("甲 & 乙", Upnp.title(meta))
+        assertEquals("video/mp4", Upnp.mime(meta))
+        assertNull(Upnp.arg(b, "Target"))
+        assertEquals("http://a/?q=1&b", Upnp.arg("<CurrentURI><![CDATA[http://a/?q=1&b]]></CurrentURI>", "CurrentURI"))
+    }
+
+    @Test fun timeRoundTrip() {
+        assertEquals("01:02:03", Upnp.time(3_723_900))
+        assertEquals(3_723_000L, Upnp.parseTime("1:02:03"))
+        assertEquals(3_723_500L, Upnp.parseTime("01:02:03.500"))
+        assertEquals(65_000L, Upnp.parseTime("65"))
+        for (bad in listOf("", "a:b:c", "1:2:3:4", "-1", "NaN", "::")) assertNull(bad, Upnp.parseTime(bad))
+    }
+
+    @Test fun searchMatching() {
+        fun q(st: String) = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nst: $st\r\n\r\n"
+        assertEquals(6, Upnp.matchSearch(q("ssdp:all"), "u").size)
+        assertEquals(listOf(Upnp.DEVICE_TYPE), Upnp.matchSearch(q(Upnp.DEVICE_TYPE), "u"))
+        assertEquals(listOf(Upnp.AV.type), Upnp.matchSearch(q(Upnp.AV.type), "u"))
+        assertTrue(Upnp.matchSearch(q("urn:dial-multiscreen-org:service:dial:1"), "u").isEmpty())
+        assertTrue(Upnp.matchSearch(Upnp.notify("x", "upnp:rootdevice", "l", true), "u").isEmpty())
+    }
+
+    @Test fun onlyNetworkUris() {
+        assertTrue(Upnp.playable("HTTP://x/a"))
+        assertFalse(Upnp.playable("file:///data/data/x"))
+        assertFalse(Upnp.playable("content://media/1"))
+    }
+
+    private fun withServer(block: (UpnpHttpServer) -> Unit) {
+        val s = UpnpHttpServer("t", "u", object : UpnpHttpServer.Handler {
+            override fun invoke(service: Upnp.Service, action: String, body: String): Map<String, String> {
+                if (action == "Seek") throw UpnpHttpServer.UpnpError(711, "Illegal seek target")
+                return mapOf("CurrentVolume" to "42")
+            }
+            override fun state(service: Upnp.Service) = mapOf("TransportState" to "PLAYING")
+        })
+        s.start()
+        try { block(s) } finally { s.stop() }
+    }
+
+    private fun soap(port: Int, svc: Upnp.Service, action: String): Pair<Int, String> {
+        val c = URL("http://127.0.0.1:$port${svc.controlPath}").openConnection() as HttpURLConnection
+        c.doOutput = true
+        c.setChunkedStreamingMode(16)
+        c.setRequestProperty("SOAPAction", "\"${svc.type}#$action\"")
+        c.outputStream.use { it.write("<x><InstanceID>0</InstanceID></x>".toByteArray()) }
+        val code = c.responseCode
+        return code to (if (code < 400) c.inputStream else c.errorStream).readBytes().decodeToString()
+    }
+
+    @Test fun httpControlAndFaults() = withServer { s ->
+        val (ok, body) = soap(s.port, Upnp.RC, "GetVolume")
+        assertEquals(200, ok)
+        assertEquals("42", Upnp.arg(body, "CurrentVolume"))
+        val (bad, fault) = soap(s.port, Upnp.AV, "Seek")
+        assertEquals(500, bad)
+        assertEquals("711", Upnp.arg(fault, "errorCode"))
+        assertEquals("401", Upnp.arg(soap(s.port, Upnp.AV, "Nope").second, "errorCode"))
+    }
+
+    @Test fun subscribeSendsInitialEventButOnlyToSubscriber() = withServer { s ->
+        fun sub(cb: String): String = Socket("127.0.0.1", s.port).use { k ->
+            k.getOutputStream().write("SUBSCRIBE ${Upnp.AV.eventPath} HTTP/1.1\r\nCALLBACK: <$cb>\r\nNT: upnp:event\r\n\r\n".toByteArray())
+            k.getInputStream().readBytes().decodeToString()
+        }
+        java.net.ServerSocket(0).use { cb ->
+            cb.soTimeout = 3000
+            assertTrue(sub("http://127.0.0.1:${cb.localPort}/e").startsWith("HTTP/1.1 200"))
+            cb.accept().use { k ->
+                val b = ByteArray(4096)
+                val n = k.getInputStream().read(b)
+                assertTrue(String(b, 0, n).startsWith("NOTIFY /e HTTP/1.1"))
+                k.getOutputStream().write("HTTP/1.1 200 OK\r\n\r\n".toByteArray())
+            }
+        }
+        assertTrue(sub("http://192.0.2.1/e").startsWith("HTTP/1.1 412"))
+    }
+}

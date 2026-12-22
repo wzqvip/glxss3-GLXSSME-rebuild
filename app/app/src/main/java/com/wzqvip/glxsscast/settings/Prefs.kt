@@ -119,6 +119,16 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getInt(KEY_UVC_AE, 1)
         set(v) { sp.edit().putInt(KEY_UVC_AE, v).apply() }
 
+    /** DLNA 接收端开关：打开 App 时自动启动 */
+    var dlnaOn: Boolean
+        get() = sp.getBoolean("dlna_on", false)
+        set(v) { sp.edit().putBoolean("dlna_on", v).apply() }
+
+    /** DLNA 设备标识：固定下来，视频 App 才会认得是同一台 */
+    val dlnaUuid: String
+        get() = sp.getString("dlna_uuid", null)
+            ?: java.util.UUID.randomUUID().toString().also { sp.edit().putString("dlna_uuid", it).apply() }
+
     /** 防频闪（Antibanding.id，默认 50 Hz，同原厂） */
     var uvcAntibanding: Int
         get() = sp.getInt(KEY_UVC_AB, 1)
