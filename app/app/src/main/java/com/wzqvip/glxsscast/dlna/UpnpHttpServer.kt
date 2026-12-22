@@ -32,8 +32,11 @@ class UpnpHttpServer(
     }
 
     companion object {
-        /** 固定端口：重开后控制端缓存的地址仍然有效；被占用时随机 */
-        private const val PREFERRED_PORT = 49494
+        /**
+         * 固定端口：重开后控制端缓存的地址仍然有效；被占用时随机。
+         * 要低于 32768：再往上是系统给出站连接随机分配的范围，会被别的 App 撞上。
+         */
+        private const val PREFERRED_PORT = 18494
         private const val MAX_BODY = 256 * 1024
         private const val MAX_LINE = 8 * 1024
         private const val MAX_HEADERS = 100
