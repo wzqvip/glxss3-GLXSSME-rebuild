@@ -38,6 +38,21 @@ import java.nio.ByteBuffer
  * 30 fps × 256k 像素 ≈ 7.7 M px/s，和旧 mapCover 同一量级。
  */
 object CastGeom {
+    /**
+     * 抓取尺寸：与屏幕当前方向同比例（系统就不会在抓取图里加黑边），且宽 ≥ 640、高 ≥ 400，
+     * 「裁剪」时不用放大。折叠屏横过来接近方形，只按高 400 算宽度会不到 640，字会糊。
+     */
+    fun captureSize(sw: Int, sh: Int): Pair<Int, Int> {
+        val w = LcdProtocol.WIDTH
+        val h = LcdProtocol.HEIGHT
+        if (sw <= 0 || sh <= 0) return w to h
+        return if (sw.toLong() * h <= sh.toLong() * w) {
+            w to (w.toLong() * sh / sw).toInt().coerceIn(h, 4096)
+        } else {
+            (h.toLong() * sw / sh).toInt().coerceIn(w, 4096) to h
+        }
+    }
+
 
     /** 与 [CastService.MODE_*] 对应 */
     const val FIT = 0

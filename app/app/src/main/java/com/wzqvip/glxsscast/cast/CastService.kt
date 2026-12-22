@@ -614,21 +614,6 @@ class CastService : Service() {
         }
     }
 
-    /**
-     * 抓取尺寸：保持与屏幕当前方向相同的宽高比，这样系统不会在抓取图里 letterbox。
-     * 竖屏（h >= w）：宽固定 640，高按比例；横屏（w > h）：高固定 400（=目标高），宽按比例。
-     */
-    private fun captureSizeFor(sw: Int, sh: Int): Pair<Int, Int> {
-        if (sw <= 0 || sh <= 0) return LcdProtocol.WIDTH to LcdProtocol.HEIGHT
-        return if (sh >= sw) {
-            val h = (LcdProtocol.WIDTH.toLong() * sh / sw).toInt().coerceIn(64, 4096)
-            LcdProtocol.WIDTH to h
-        } else {
-            val w = (LcdProtocol.HEIGHT.toLong() * sw / sh).toInt().coerceIn(64, 4096)
-            w to LcdProtocol.HEIGHT
-        }
-    }
-
     private fun startCasting(resultCode: Int, data: Intent) {
         if (running) {
             // 已在投屏：只切模式
@@ -740,6 +725,7 @@ class CastService : Service() {
         running = true
         stopScheduled = false
         sendFailStreak = 0
+        lastError = ""
         frameSeq = 0
         lastFrameAt = 0
         countWindow = 0
@@ -757,7 +743,7 @@ class CastService : Service() {
         val mp = projection ?: throw IllegalStateException("no projection")
         val hd = handler ?: throw IllegalStateException("no handler")
         val (sw, sh) = screenSize()
-        val (w, h) = captureSizeFor(sw, sh)
+        val (w, h) = CastGeom.captureSize(sw, sh)
         captureW = w
         captureH = h
         captureDesc = "${captureW}×${captureH}"
@@ -822,7 +808,7 @@ class CastService : Service() {
         val vd = virtualDisplay ?: return
         val hd = handler ?: return
         val (sw, sh) = screenSize()
-        val (nw, nh) = captureSizeFor(sw, sh)
+        val (nw, nh) = CastGeom.captureSize(sw, sh)
         if (nw == captureW && nh == captureH) return
 
         val oldReader = imageReader
@@ -992,6 +978,7 @@ class CastService : Service() {
             }
             if (ok) {
                 sendFailStreak = 0
+                lastError = ""
                 frames++
                 countWindow++
                 val now = System.currentTimeMillis()

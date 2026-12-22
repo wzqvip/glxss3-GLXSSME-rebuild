@@ -35,8 +35,12 @@ class UsbLink private constructor(private val ctx: Context) {
         const val PID = 0x0030
         const val ACTION_PERMISSION = "com.wzqvip.glxsscast.USB_PERMISSION"
         private const val TAG = "UsbLink"
+        /** 整帧发不出去时的分块上下限，见 [txChunk] */
+        private const val MAX_SPLIT = 256 * 1024
         private const val CHUNK = 16 * 1024
-        private const val TIMEOUT_MS = 2000
+        private const val GROW_AFTER_FRAMES = 60
+        /** 快于这个时间的失败视为没发出任何数据 */
+        private const val FAST_FAIL_MS = 500L
         private const val FRAME_TIMEOUT_MS = 5000
 
         /** 连续多少帧发送失败就认定链路/固件异常（上层停流 + crash 快照） */
@@ -80,6 +84,14 @@ class UsbLink private constructor(private val ctx: Context) {
     @Volatile var failStreak: Int = 0; private set
     @Volatile var lastSendOk: Boolean = true; private set
     @Volatile var failTotal: Long = 0; private set
+
+    /**
+     * 每次 bulkTransfer 的大小。Linux 5.x 要为一次传输找一整块连续内存，手机开机久了内存零碎，
+     * 1 MB 会直接失败（华为 PAL-AL00 实测），这时逐级缩到 256 K / 64 K / 16 K。都是 512 的倍数，
+     * 固件看到的仍是同一帧。
+     */
+    @Volatile private var txChunk = Int.MAX_VALUE
+    private var txChunkFrames = 0
 
     // LCD_TX 日志限流（见 sendFrame）
     @Volatile private var lastTxLogAt = 0L
@@ -261,8 +273,8 @@ class UsbLink private constructor(private val ctx: Context) {
      * 发送一帧（已含 16 字节头）。
      *
      * 策略（0.1.3）：
-     * 1. 与原厂一致，**单次** bulkTransfer 整帧；
-     * 2. 短写（>0 但 <size）只把**同一帧**剩下的字节分块补完（保持帧边界，不重发已发部分）；
+     * 1. 与原厂一致，**单次** bulkTransfer 整帧；内核为它分配不出内存时改用小块（见 [txChunk]）；
+     * 2. 短写（>0 但 <size）只补**同一帧**剩下的字节（保持帧边界，不重发已发部分）；
      * 3. 补不齐 / 直接失败 → 记 failStreak，连续 [FAIL_LIMIT] 次 dump 一次 crash 现场，
      *    不再无限重试（上层看到连续失败会停流，避免把固件继续打崩）。
      */
@@ -272,31 +284,26 @@ class UsbLink private constructor(private val ctx: Context) {
         val seq = frameSeq.incrementAndGet()
         var total = 0
         val t0 = SystemClock.elapsedRealtime()
-        var n: Int
-        try {
-            n = UsbGate.io("lcd_tx#$seq") {
-                c.bulkTransfer(ep, frame, 0, frame.size, FRAME_TIMEOUT_MS)
+        var n = 0
+        while (total < frame.size) {
+            val len = minOf(txChunk, frame.size - total)
+            val t1 = SystemClock.elapsedRealtime()
+            n = try {
+                UsbGate.io("lcd_tx#$seq") { c.bulkTransfer(ep, frame, total, len, FRAME_TIMEOUT_MS) }
+            } catch (t: Throwable) {
+                Oplog.logf("LCD_TX", "seq=%d size=%d THREW %s", seq, frame.size, t.javaClass.simpleName)
+                break
             }
-        } catch (t: Throwable) {
-            Oplog.logf("LCD_TX", "seq=%d size=%d THREW %s", seq, frame.size, t.javaClass.simpleName)
-            n = -1
-        }
-        if (n > 0) total = n
-        if (n != frame.size && n > 0) {
-            // 同一帧补齐（不重发已发内容，保证固件端帧边界不被破坏）
-            val deadline = SystemClock.elapsedRealtime() + 3000
-            while (total < frame.size && SystemClock.elapsedRealtime() < deadline) {
-                val len = minOf(CHUNK, frame.size - total)
-                val m = try {
-                    UsbGate.io("lcd_tx#$seq+") {
-                        c.bulkTransfer(ep, frame, total, len, TIMEOUT_MS)
-                    }
-                } catch (t: Throwable) {
-                    -1
-                }
-                if (m <= 0) break
-                total += m
+            if (n > 0) {
+                total += n
+                continue
             }
+            // 立即失败 = 一个字节都没发出去（多半是内核凑不出这么大的连续内存），换小块从原处接着发。
+            // 等很久才失败则可能已经发了一部分，再发会错位，放弃这一帧
+            if (txChunk <= CHUNK || SystemClock.elapsedRealtime() - t1 > FAST_FAIL_MS) break
+            txChunk = if (txChunk > MAX_SPLIT) MAX_SPLIT else txChunk / 4
+            txChunkFrames = 0
+            Oplog.logf("LCD_TX", "seq=%d 发 %d B 立即失败，改为每次 %d B", seq, len, txChunk)
         }
         val dt = (SystemClock.elapsedRealtime() - t0).toInt()
         val ok = total == frame.size
@@ -306,6 +313,11 @@ class UsbLink private constructor(private val ctx: Context) {
             framesSent++
             bytesSent += total
             failStreak = 0
+            // 内存零碎往往是一时的：隔一阵试大一级，小块（16 K）每帧要多花约 8 ms
+            if (txChunk < MAX_SPLIT && ++txChunkFrames >= GROW_AFTER_FRAMES) {
+                txChunk *= 4
+                txChunkFrames = 0
+            }
         } else {
             failTotal++
             failStreak++

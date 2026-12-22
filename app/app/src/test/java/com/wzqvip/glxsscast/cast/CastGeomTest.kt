@@ -183,4 +183,14 @@ class CastGeomTest {
         val b = pixel(zoomed, 0, 200)[0]
         assertTrue("放大后左边缘应更靠内容中间（裁剪更多）：$a → $b", b > a)
     }
+
+    @Test
+    fun captureSizeNeverBelowLcd() {
+        assertEquals(640 to 1386, CastGeom.captureSize(1080, 2340))
+        assertEquals(866 to 400, CastGeom.captureSize(2340, 1080))
+        assertEquals(640 to 721, CastGeom.captureSize(2200, 2480))
+        assertEquals(640 to 567, CastGeom.captureSize(2480, 2200))
+        assertEquals(640 to 400, CastGeom.captureSize(2560, 1600))
+        assertEquals(640 to 400, CastGeom.captureSize(0, 0))
+    }
 }

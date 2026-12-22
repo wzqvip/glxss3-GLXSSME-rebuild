@@ -157,6 +157,8 @@ object LcdControl {
         return xfer(conn, 0x10, if (on) 1 else 0, IFACE_AUX, ByteArray(1), 1) > 0
     }
 
+    private const val COLD_LIGHT_MS = 1200L
+
     /**
      * 手动亮度下取一次环境光。光感和自动亮度是同一个开关（0x10），固件约每秒按光感改一次亮度，
      * 所以开 → 读 → 关在同一次 USB 占用里做完（几毫秒）；万一还是撞上了，把亮度改回 [keep]。
@@ -164,22 +166,37 @@ object LcdControl {
      */
     fun sampleLight(conn: UsbDeviceConnection, keep: Int): Int {
         val r = ByteArray(28)
+        val b = ByteArray(1)
         var lux = -1
+        fun read() {
+            if (conn.controlTransfer(REQ_CTRL, 0x16, 0, IFACE_AUX, r, 28, TIMEOUT) == 28) {
+                lux = (r[2].toInt() and 0xff) or ((r[3].toInt() and 0xff) shl 8)
+            }
+        }
+        fun off() = conn.controlTransfer(REQ_CTRL, 0x10, 0, IFACE_AUX, b, 1, TIMEOUT)
+        val t0 = android.os.SystemClock.elapsedRealtime()
         UsbGate.io("light") {
-            val b = ByteArray(1)
             conn.controlTransfer(REQ_CTRL, 0x10, 1, IFACE_AUX, b, 1, TIMEOUT)
             for (i in 0 until 5) {
-                if (conn.controlTransfer(REQ_CTRL, 0x16, 0, IFACE_AUX, r, 28, TIMEOUT) == 28) {
-                    lux = (r[2].toInt() and 0xff) or ((r[3].toInt() and 0xff) shl 8)
-                }
+                read()
                 if (lux > 0) break
                 Thread.sleep(5)
             }
-            conn.controlTransfer(REQ_CTRL, 0x10, 0, IFACE_AUX, b, 1, TIMEOUT)
+            if (lux > 0) off()
         }
+        // 复位后光感要重新启动，几毫秒内读不到；这时多等一会儿，期间不占着 USB
+        while (lux <= 0 && android.os.SystemClock.elapsedRealtime() - t0 < COLD_LIGHT_MS) {
+            Thread.sleep(30)
+            UsbGate.io("light") {
+                read()
+                if (lux > 0) off()
+            }
+        }
+        if (lux <= 0) UsbGate.io("light") { off() }
+        val ms = android.os.SystemClock.elapsedRealtime() - t0
         val now = readStatus(conn)?.luminance ?: keep
         if (now != keep) setBrightness(conn, keep)
-        Oplog.logf("CTRL", "手动亮度取光照 lux=%d 亮度=%d/%d", lux, now, keep)
+        Oplog.logf("CTRL", "手动亮度取光照 lux=%d 用时 %d ms 亮度=%d/%d", lux, ms, now, keep)
         return lux
     }
 

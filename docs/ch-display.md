@@ -181,7 +181,7 @@ frame     = 16 + payload           = 1,024,016 B
 3) 0xA1/0x02 wValue=1      开屏（屏被关时只发帧不会亮）
 4) 0xA1/0x05 wValue=2      切到投屏显示模式
 5) 组帧：16 B 头（format=1, totalLen=1,024,016）+ 640×400 RGBA
-6) bulkTransfer(EP 0x01, 1,024,016 B, timeout=5000)；短写/失败则 16 KB 分块重试
+6) bulkTransfer(EP 0x01, 1,024,016 B, timeout=5000)；立即失败则改用 256 / 64 / 16 KB 小块接着发
 7) 循环 5–6；停止时发 0xA1/0x05 wValue=1（或 0xA1/0x02 wValue=0）
 8) 亮度/roll 可随时发：0xA1/0x01 / 0xA1/0x03（roll 仅诊断，翻转用软件）
 ```

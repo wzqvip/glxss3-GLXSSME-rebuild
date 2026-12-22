@@ -127,6 +127,8 @@ class MainActivity : ComponentActivity() {
     private var showUvc by mutableStateOf(false)
     /** 当前页：见 [TABS] */
     private var tab by mutableStateOf(0)
+    /** 展开着的 [Fold]；放在这里，切页回来还是展开的 */
+    private val openFolds = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
     /** usb.isOpen / CastService.running 的界面副本，每 0.5 秒刷新 */
     private var usbOpen by mutableStateOf(false)
     private var casting by mutableStateOf(false)
@@ -2560,6 +2562,10 @@ class MainActivity : ComponentActivity() {
         val castOn = com.wzqvip.glxsscast.cast.CastService.running
         val cam = activeUvc
         val uvcOn = cam?.isRunning == true
+        if (!castOn && !uvcOn) {
+            stressInfo = "投屏和摄像头都没开。先打开至少一个再测"
+            return
+        }
         val autoRec = !recorder.isRecording
         if (autoRec) {
             recSource = if (castOn) RecordSource.CAST else RecordSource.UVC
@@ -2830,11 +2836,11 @@ class MainActivity : ComponentActivity() {
     /** 点标题展开 / 收起的一组设置，默认收起 */
     @Composable
     private fun Fold(title: String, content: @Composable () -> Unit) {
-        var open by androidx.compose.runtime.saveable.rememberSaveable(title) { mutableStateOf(false) }
+        val open = openFolds[title] == true
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 (if (open) "▾ " else "▸ ") + title,
-                Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 8.dp),
+                Modifier.fillMaxWidth().clickable { openFolds[title] = !open }.padding(vertical = 8.dp),
                 style = MaterialTheme.typography.titleSmall
             )
             if (open) content()
@@ -2862,7 +2868,12 @@ class MainActivity : ComponentActivity() {
                         "未投屏"
                     }
                     usbOpen = usb.isOpen
-                    casting = com.wzqvip.glxsscast.cast.CastService.running
+                    val nowCasting = com.wzqvip.glxsscast.cast.CastService.running
+                    // 投屏自己停了（拔线、发送失败）：把原因写出来，别留着「投屏已启动」
+                    if (casting && !nowCasting) {
+                        com.wzqvip.glxsscast.cast.CastService.lastError.takeIf { it.isNotEmpty() }?.let { status = it }
+                    }
+                    casting = nowCasting
                     hidOn = hidSensor?.running == true
                     // 中断端点没数据时会自动退回控制请求，界面跟着变
                     if (hidOn) hidSensor?.let { hidMode = it.mode }
