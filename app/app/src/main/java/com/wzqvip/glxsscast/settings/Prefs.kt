@@ -124,6 +124,11 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getBoolean("dlna_on", false)
         set(v) { sp.edit().putBoolean("dlna_on", v).apply() }
 
+    /** DLNA 画面模式（VideoLcd.Fit 的序号）：0 适应，1 裁切，2 拉伸 */
+    var dlnaFit: Int
+        get() = sp.getInt("dlna_fit", 0)
+        set(v) { sp.edit().putInt("dlna_fit", v).apply() }
+
     /** DLNA 设备标识：固定下来，视频 App 才会认得是同一台 */
     val dlnaUuid: String
         get() = sp.getString("dlna_uuid", null)

@@ -44,6 +44,22 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
     /** 叠在画面上的信息；null = 不显示 */
     data class Overlay(val title: String, val status: String, val posMs: Long, val durMs: Long)
 
+    /** 画面怎么放进 640×400 */
+    enum class Fit(val label: String) {
+        CONTAIN("适应"), COVER("裁切"), STRETCH("拉伸");
+
+        /** 画面相对屏幕的横、纵缩放；> 1 的部分被裁掉 */
+        fun scale(video: Float, screen: Float): Pair<Float, Float> = when (this) {
+            CONTAIN -> if (video >= screen) 1f to screen / video else video / screen to 1f
+            COVER -> if (video >= screen) video / screen to 1f else 1f to screen / video
+            STRETCH -> 1f to 1f
+        }
+
+        companion object {
+            fun from(i: Int) = entries.getOrElse(i) { CONTAIN }
+        }
+    }
+
     private companion object {
         const val W = LcdProtocol.WIDTH
         const val H = LcdProtocol.HEIGHT
@@ -76,6 +92,7 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
     /** 显示宽高比（已含像素宽高比） */
     @Volatile private var aspect = 16f / 9f
 
+    private var fit = Fit.CONTAIN
     private var hasVideo = false
     private var dirty = false
     private var overlay: Overlay? = null
@@ -110,6 +127,15 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
 
     fun setAspect(a: Float) {
         if (a.isFinite() && a > 0.1f) aspect = a
+    }
+
+    /** 立即生效，暂停时也会重画 */
+    fun setFit(f: Fit) {
+        handler.post {
+            fit = f
+            dirty = true
+            render()
+        }
     }
 
     fun setEnabled(on: Boolean) {
@@ -235,10 +261,7 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         val f = if (LcdProtocol.flip180) -1f else 1f
         if (hasVideo) {
-            val screen = W.toFloat() / H
-            val a = aspect
-            val sx = if (a >= screen) 1f else a / screen
-            val sy = if (a >= screen) screen / a else 1f
+            val (sx, sy) = fit.scale(aspect, W.toFloat() / H)
             draw(progVideo, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex[0], stMatrix, texUp, sx * f, -sy * f)
         }
         overlay?.let { o ->

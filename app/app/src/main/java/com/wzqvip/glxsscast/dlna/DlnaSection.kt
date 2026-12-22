@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.wzqvip.glxsscast.settings.Prefs
+import com.wzqvip.glxsscast.uvc.ChoiceRow
 
 /** 「视频 App 投屏（DLNA）」：总开关 + 正在播放的控制 */
 @Composable
@@ -42,6 +43,23 @@ fun DlnaSection() {
                 Prefs.get(ctx).dlnaOn = it
                 if (it) DlnaService.start(ctx) else DlnaService.stop(ctx)
             })
+        }
+        if (ui.running) {
+            var fit by remember { mutableStateOf(VideoLcd.Fit.from(Prefs.get(ctx).dlnaFit)) }
+            ChoiceRow("画面", VideoLcd.Fit.entries.map { it.label }, fit.ordinal) {
+                fit = VideoLcd.Fit.from(it)
+                Prefs.get(ctx).dlnaFit = it
+                DlnaService.setFit(fit)
+            }
+            Text(
+                when (fit) {
+                    VideoLcd.Fit.CONTAIN -> "完整显示，比例不对的地方留黑边（16:9 上下各 20 像素）"
+                    VideoLcd.Fit.COVER -> "铺满不变形，多出来的裁掉（16:9 左右各裁 5%）"
+                    VideoLcd.Fit.STRETCH -> "铺满不裁切，画面会变形（16:9 竖向拉长 11%）"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
         if (ui.title.isNotEmpty()) {
             Text("${ui.state} · ${ui.title}", style = MaterialTheme.typography.bodySmall, maxLines = 2)

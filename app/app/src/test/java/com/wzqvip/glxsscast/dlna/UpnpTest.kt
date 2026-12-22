@@ -53,6 +53,20 @@ class UpnpTest {
         assertTrue(Upnp.matchSearch(Upnp.notify("x", "upnp:rootdevice", "l", true), "u").isEmpty())
     }
 
+    @Test fun fitScale() {
+        val screen = 1.6f
+        fun check(f: VideoLcd.Fit, video: Float, x: Float, y: Float) {
+            val (sx, sy) = f.scale(video, screen)
+            assertEquals(x, sx, 1e-4f)
+            assertEquals(y, sy, 1e-4f)
+        }
+        check(VideoLcd.Fit.CONTAIN, 16f / 9, 1f, 0.9f)
+        check(VideoLcd.Fit.COVER, 16f / 9, 1.1111f, 1f)
+        check(VideoLcd.Fit.CONTAIN, 0.8f, 0.5f, 1f)
+        check(VideoLcd.Fit.COVER, 0.8f, 1f, 2f)
+        check(VideoLcd.Fit.STRETCH, 3f, 1f, 1f)
+    }
+
     @Test fun onlyNetworkUris() {
         assertTrue(Upnp.playable("HTTP://x/a"))
         assertFalse(Upnp.playable("file:///data/data/x"))

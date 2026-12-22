@@ -37,6 +37,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.wzqvip.glxsscast.cast.CastService
 import com.wzqvip.glxsscast.diag.Oplog
@@ -95,6 +97,7 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
         fun togglePlay(): Boolean = instance?.toggle() ?: false
         fun seekTo(ms: Long) = instance?.seek(ms)
         fun stopPlayback() = instance?.halt()
+        fun setFit(f: VideoLcd.Fit) = instance?.lcd?.setFit(f)
         fun dump(f: java.io.File) = instance?.lcd?.dump(f)
         fun stats(): String = instance?.let { "decoded=${it.lcd.decoded} sent=${it.lcd.sent} ${ui.state} ${ui.posMs}/${ui.durMs}" } ?: "off"
     }
@@ -156,6 +159,7 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
             multicast = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
                 .createMulticastLock("glxss-dlna").apply { setReferenceCounted(false); acquire() }
             lcd = VideoLcd(usb) { main.post { onUsbLost() } }
+            lcd.setFit(VideoLcd.Fit.from(Prefs.get(this).dlnaFit))
             player = buildPlayer()
             created = true
             val uuid = Prefs.get(this).dlnaUuid
@@ -209,7 +213,14 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
         val net = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setUserAgent("Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}) GLXSS3Cast")
-        return ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
+        // 有的系统把软件解码器排在硬件前面；LG G850N 的软件 H.264 解码 B 站低码率视频会输出全 0（整屏绿）
+        val hardwareFirst = MediaCodecSelector { mime, secure, tunneling ->
+            MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling).let { all ->
+                if (MimeTypes.isVideo(mime)) all.sortedByDescending { it.hardwareAccelerated } else all
+            }
+        }
+        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true).setMediaCodecSelector(hardwareFirst)
+        return ExoPlayer.Builder(this, renderers)
             .setMediaSourceFactory(DefaultMediaSourceFactory(net))
             .setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true
@@ -221,6 +232,12 @@ class DlnaService : Service(), UpnpHttpServer.Handler {
                 // 眼镜只有 640×400，多码率流不用拉 1080p
                 trackSelectionParameters = trackSelectionParameters.buildUpon().setMaxVideoSize(1280, 720).build()
                 setVideoSurface(lcd.surface)
+                addAnalyticsListener(object : AnalyticsListener {
+                    override fun onVideoDecoderInitialized(t: AnalyticsListener.EventTime, name: String, at: Long, ms: Long) =
+                        Oplog.logf("DLNA", "视频解码器 %s", name)
+                    override fun onVideoCodecError(t: AnalyticsListener.EventTime, e: Exception) =
+                        Oplog.logf("DLNA", "视频解码器出错 %s", e.message)
+                })
                 addListener(object : Player.Listener {
                     override fun onVideoSizeChanged(v: VideoSize) {
                         if (v.width > 0 && v.height > 0) {
