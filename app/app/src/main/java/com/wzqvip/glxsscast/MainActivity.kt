@@ -127,6 +127,8 @@ class MainActivity : ComponentActivity() {
     private var showUvc by mutableStateOf(false)
     /** 当前页：见 [TABS] */
     private var tab by mutableStateOf(0)
+    /** 系统是否已对本 App 忽略电池优化，每 0.5 秒刷新 */
+    private var batteryExempt by mutableStateOf(false)
     /** 展开着的 [Fold]；放在这里，切页回来还是展开的 */
     private val openFolds = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
     /** usb.isOpen / CastService.running 的界面副本，每 0.5 秒刷新 */
@@ -2868,6 +2870,7 @@ class MainActivity : ComponentActivity() {
                         "未投屏"
                     }
                     usbOpen = usb.isOpen
+                    batteryExempt = isBatteryExempt()
                     val nowCasting = com.wzqvip.glxsscast.cast.CastService.running
                     // 投屏自己停了（拔线、发送失败）：把原因写出来，别留着「投屏已启动」
                     if (casting && !nowCasting) {
@@ -3054,6 +3057,7 @@ class MainActivity : ComponentActivity() {
         }
         HorizontalDivider()
         com.wzqvip.glxsscast.dlna.DlnaSection()
+        BatteryRow()
 
         HorizontalDivider()
         com.wzqvip.glxsscast.dlna.HudSection { onHudItems() }
@@ -3076,6 +3080,42 @@ class MainActivity : ComponentActivity() {
             }
             com.wzqvip.glxsscast.cast.AaCastSection { status = it }
             com.wzqvip.glxsscast.cast.CastHudSection { status = it }
+        }
+    }
+
+    private fun isBatteryExempt() = getSystemService(android.os.PowerManager::class.java)
+        ?.isIgnoringBatteryOptimizations(packageName) == true
+
+    /** 忽略电池优化：绿点 = 已允许；没允许时点按钮弹系统确认框 */
+    @Composable
+    private fun BatteryRow() {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(10.dp)
+                    .background(if (batteryExempt) Color(0xFF2E9E5B) else Color(0xFF9E9E9E), CircleShape)
+            )
+            Column(Modifier.weight(1f)) {
+                Text("忽略电池优化")
+                Note(if (batteryExempt) "已允许，息屏播放更稳定" else "未允许，息屏后系统可能限制联网和后台播放")
+            }
+            if (!batteryExempt) Button(onClick = { requestBatteryExempt() }) { Text("允许") }
+        }
+    }
+
+    @android.annotation.SuppressLint("BatteryLife") // 不上架 Play，息屏播放需要
+    private fun requestBatteryExempt() {
+        val ask = Intent(
+            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            android.net.Uri.parse("package:$packageName")
+        )
+        val list = Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        // 有的系统没有直接确认框，退到电池优化列表
+        if (listOf(ask, list).none { runCatching { startActivity(it) }.isSuccess }) {
+            status = "打不开电池优化设置，请在系统设置里搜「电池优化」"
         }
     }
 
