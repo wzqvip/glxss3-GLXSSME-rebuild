@@ -7,7 +7,7 @@ import kotlin.math.sqrt
 
 /**
  * 磁罗盘：硬铁偏移 + 各轴缩放校准，倾斜补偿后算磁方位。
- * 算法参考 glxss-client 的 interaction.py，坐标约定 +Y 朝下、+Z 朝前。
+ * 坐标约定 +Y 朝下、+Z 朝前。
  */
 class Compass {
     private val lo = IntArray(3)
@@ -42,7 +42,8 @@ class Compass {
     fun finish(): Boolean {
         collecting = false
         val s = spans()
-        if (samples < 60 || s.min() < 40 || s.min() < s.max() * 0.2) return false
+        // 10 Hz 采样，至少转 5 秒；最窄的轴也要转出最宽轴的三成
+        if (samples < 50 || s.min() < s.max() * 0.3 || s.min() < 50) return false
         val mean = s.sum() / 3f
         offset = FloatArray(3) { (lo[it] + hi[it]) / 2f }
         scale = FloatArray(3) { mean / s[it] }
@@ -60,25 +61,27 @@ class Compass {
         valid = true
     }
 
-    /** 磁方位（度，北=0，顺时针）；没有磁场 / 重力数据，或正对上下方时返回 null */
+    /**
+     * 磁方位（度，北=0，顺时针）：东 = 下 × 磁场，北 = 东 × 下，再看前方 (0,0,1) 落在哪。
+     * 没有磁场 / 重力数据，或正对上下方时返回 null。
+     */
     fun heading(mag: IntArray, acc: IntArray): Float? {
         if (mag.all { it == 0 }) return null
-        val g = sqrt(acc.sumOf { it.toDouble() * it })
-        if (g < 1) return null
-        val d = DoubleArray(3) { acc[it] / g }
-        val m = DoubleArray(3) { (mag[it] - offset[it]).toDouble() * scale[it] }
-        // 前方 (0,0,1) 投影到水平面
-        val f = doubleArrayOf(-d[2] * d[0], -d[2] * d[1], 1 - d[2] * d[2])
-        val fl = sqrt(f.sumOf { it * it })
-        if (fl < 0.1) return null
-        for (i in 0..2) f[i] /= fl
-        val r = doubleArrayOf(
-            d[1] * f[2] - d[2] * f[1], d[2] * f[0] - d[0] * f[2], d[0] * f[1] - d[1] * f[0]
-        )
-        val north = m[0] * f[0] + m[1] * f[1] + m[2] * f[2]
-        val east = -(m[0] * r[0] + m[1] * r[1] + m[2] * r[2])
-        if (hypot(north, east) < 1e-6) return null
-        return ((Math.toDegrees(atan2(east, north)) + 360) % 360).toFloat()
+        val down = unit(DoubleArray(3) { acc[it].toDouble() }) ?: return null
+        val field = DoubleArray(3) { (mag[it] - offset[it]).toDouble() * scale[it] }
+        val east = unit(cross(down, field)) ?: return null
+        val north = cross(east, down)
+        if (hypot(east[2], north[2]) < 0.1) return null
+        return ((Math.toDegrees(atan2(east[2], north[2])) + 360) % 360).toFloat()
+    }
+
+    private fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(
+        a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]
+    )
+
+    private fun unit(v: DoubleArray): DoubleArray? {
+        val n = sqrt(v.sumOf { it * it })
+        return if (n < 1e-6) null else DoubleArray(3) { v[it] / n }
     }
 
     companion object {
