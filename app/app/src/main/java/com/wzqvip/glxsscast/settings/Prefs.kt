@@ -129,6 +129,26 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getInt("dlna_fit", 0)
         set(v) { sp.edit().putInt("dlna_fit", v).apply() }
 
+    /** 视频 HUD 内容（VideoHud 的位掩码），默认只有时间；0 = 关 */
+    var dlnaHudItems: Int
+        get() = sp.getInt("dlna_hud_items", 1)
+        set(v) { sp.edit().putInt("dlna_hud_items", v).apply() }
+
+    /** 视频 HUD 位置：0 右上，1 左上，2 右下，3 左下 */
+    var dlnaHudCorner: Int
+        get() = sp.getInt("dlna_hud_corner", 0)
+        set(v) { sp.edit().putInt("dlna_hud_corner", v).apply() }
+
+    /** 视频 HUD 字号：0 小，1 中，2 大 */
+    var dlnaHudSize: Int
+        get() = sp.getInt("dlna_hud_size", 1)
+        set(v) { sp.edit().putInt("dlna_hud_size", v).apply() }
+
+    /** 视频 HUD 不透明度（%） */
+    var dlnaHudAlpha: Int
+        get() = sp.getInt("dlna_hud_alpha", 100)
+        set(v) { sp.edit().putInt("dlna_hud_alpha", v).apply() }
+
     /** DLNA 设备标识：固定下来，视频 App 才会认得是同一台 */
     val dlnaUuid: String
         get() = sp.getString("dlna_uuid", null)

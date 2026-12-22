@@ -67,6 +67,25 @@ class UpnpTest {
         check(VideoLcd.Fit.STRETCH, 3f, 1f, 1f)
     }
 
+    @Test fun uncropRestoresFullPicture() {
+        // 360 行放在 368 行的缓冲里，上下颠倒：系统给的是 1..359 行
+        val a = LcdMath.uncrop(-358f / 368, 359f / 368, 360)
+        assertEquals(-360f / 368, a.scale, 1e-5f)
+        assertEquals(360f / 368, a.offset, 1e-5f)
+        assertEquals(1f / 368, a.margin, 1e-6f)
+        // 没有裁剪、或看不懂的矩阵：不动
+        assertEquals(1f, LcdMath.uncrop(1f, 0f, 640).scale, 0f)
+        assertEquals(0.5f, LcdMath.uncrop(0.5f, 0.1f, 331).scale, 0f)
+    }
+
+    @Test fun hudText() {
+        val all = VideoHud.CLOCK or VideoHud.REMAIN or VideoHud.BATTERY or VideoHud.VOLTAGE
+        assertEquals("3.97V  7%  -1:05  22:20", VideoHud.text(all, "22:20", 65_000, 7, 3973))
+        assertEquals("-1:00:00  22:20", VideoHud.text(3, "22:20", 3_600_000, 7, 3973))
+        assertEquals("22:20", VideoHud.text(all, "22:20", null, -1, 0))
+        assertEquals("", VideoHud.text(0, "22:20", 1, 1, 1))
+    }
+
     @Test fun onlyNetworkUris() {
         assertTrue(Upnp.playable("HTTP://x/a"))
         assertFalse(Upnp.playable("file:///data/data/x"))

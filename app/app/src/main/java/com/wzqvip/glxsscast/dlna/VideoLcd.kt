@@ -41,8 +41,11 @@ import java.util.concurrent.TimeUnit
  */
 class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
 
+    /** 底部进度条 */
+    data class Bar(val title: String, val status: String, val posMs: Long, val durMs: Long)
+
     /** 叠在画面上的信息；null = 不显示 */
-    data class Overlay(val title: String, val status: String, val posMs: Long, val durMs: Long)
+    data class Overlay(val bar: Bar?, val hud: VideoHud?)
 
     /** 画面怎么放进 640×400 */
     enum class Fit(val label: String) {
@@ -66,8 +69,15 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         const val FAIL_LIMIT = 5
         const val VS = "attribute vec4 p; attribute vec4 t; uniform mat4 m; uniform vec2 s; varying vec2 v;" +
             "void main(){ gl_Position = vec4(p.xy * s, 0.0, 1.0); v = (m * t).xy; }"
-        const val FS_VIDEO = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;" +
-            "varying vec2 v; uniform samplerExternalOES x; void main(){ gl_FragColor = vec4(texture2D(x, v).rgb, 1.0); }"
+        /**
+         * 坐标必须 highp：半精度在 1080P 上误差约 1 像素。
+         * o = 四个采样点的偏移（缩小 1.5 倍以上才用，避免漏像素）；c = 有效画面的边界。
+         */
+        const val FS_VIDEO = "#extension GL_OES_EGL_image_external : require\nprecision highp float;" +
+            "varying vec2 v; uniform samplerExternalOES x; uniform vec2 o; uniform vec4 c;" +
+            "vec3 g(vec2 d){ return texture2D(x, clamp(v + d, c.xy, c.zw)).rgb; }" +
+            "void main(){ gl_FragColor = vec4(o == vec2(0.0) ? g(o) :" +
+            " 0.25 * (g(o) + g(-o) + g(vec2(o.x, -o.y)) + g(vec2(-o.x, o.y))), 1.0); }"
         const val FS_BMP = "precision mediump float; varying vec2 v; uniform sampler2D x; void main(){ gl_FragColor = texture2D(x, v); }"
         val IDENTITY = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
     }
@@ -89,6 +99,9 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
 
     /** 播放器往这里输出 */
     @Volatile var surface: Surface? = null; private set
+    @Volatile private var videoW = 0
+    @Volatile private var videoH = 0
+    private val bounds = FloatArray(4)
     /** 显示宽高比（已含像素宽高比） */
     @Volatile private var aspect = 16f / 9f
 
@@ -125,7 +138,10 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         Thread({ sendLoop() }, "dlna-lcd").apply { isDaemon = true }.start()
     }
 
-    fun setAspect(a: Float) {
+    fun setVideoSize(w: Int, h: Int, pixelAspect: Float) {
+        videoW = w
+        videoH = h
+        val a = w * pixelAspect / h
         if (a.isFinite() && a > 0.1f) aspect = a
     }
 
@@ -262,6 +278,17 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         val f = if (LcdProtocol.flip180) -1f else 1f
         if (hasVideo) {
             val (sx, sy) = fit.scale(aspect, W.toFloat() / H)
+            fixCrop(0, 12, videoW, 0)
+            fixCrop(5, 13, videoH, 1)
+            GLES20.glUseProgram(progVideo)
+            GLES20.glUniform4fv(GLES20.glGetUniformLocation(progVideo, "c"), 1, bounds, 0)
+            val shrinkX = videoW / (sx * W)
+            val shrinkY = videoH / (sy * H)
+            val many = maxOf(shrinkX, shrinkY) > 1.5f
+            GLES20.glUniform2f(
+                GLES20.glGetUniformLocation(progVideo, "o"),
+                if (many) stMatrix[0] * 0.25f / (sx * W) else 0f, if (many) stMatrix[5] * 0.25f / (sy * H) else 0f
+            )
             draw(progVideo, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex[0], stMatrix, texUp, sx * f, -sy * f)
         }
         overlay?.let { o ->
@@ -287,6 +314,21 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
         }
     }
 
+    /**
+     * 解码缓冲常比画面大（360 行的视频放在 368 行里）。SurfaceTexture 给的矩阵为防止采到边外，
+     * 两头各多裁 1 像素，画面因此被拉长 0.6%，360P 就不能和屏幕逐像素对齐。
+     * 这里还原成真正的画面范围，防越界改由着色器里的 [bounds] 负责。
+     */
+    private fun fixCrop(scale: Int, offset: Int, size: Int, axis: Int) {
+        val fixed = LcdMath.uncrop(stMatrix[scale], stMatrix[offset], size)
+        val s = fixed.scale
+        val o = fixed.offset
+        stMatrix[scale] = s
+        stMatrix[offset] = o
+        bounds[axis] = minOf(o, o + s) + fixed.margin
+        bounds[axis + 2] = maxOf(o, o + s) - fixed.margin
+    }
+
     private fun draw(p: Int, target: Int, id: Int, m: FloatArray, t: FloatBuffer, sx: Float, sy: Float) {
         GLES20.glUseProgram(p)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -310,6 +352,11 @@ class VideoLcd(private val usb: UsbLink, private val onUsbFail: () -> Unit) {
     private fun paint(o: Overlay) {
         overlayBmp.eraseColor(Color.TRANSPARENT)
         val c = Canvas(overlayBmp)
+        o.hud?.draw(c, if (o.bar != null) H - 104f else H.toFloat())
+        o.bar?.let { paintBar(c, it) }
+    }
+
+    private fun paintBar(c: Canvas, o: Bar) {
         fill.color = Color.argb(150, 0, 0, 0)
         c.drawRect(0f, H - 104f, W.toFloat(), H.toFloat(), fill)
         text.textSize = 24f
