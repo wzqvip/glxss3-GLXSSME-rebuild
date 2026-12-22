@@ -45,7 +45,7 @@
 | 区间 | 长度 | 内容 | 加密 |
 |---|---|---|---|
 | `0x000000`–`0x000048` | 72 B | `MA2x` 容器头（TLV：名字/段/寄存器初始化） | 明文 |
-| `0x000048`–`0x0F4590` | ~1 MB | LEON/SPARC 一级引导（DDR init）+ `0xFF000000` 填充 + 资源 | 明文 |
+| `0x000048`–`0x0F4590` | ~1 MB | LEON/SPARC 一级引导（DDR init）+ 开机黑屏图（640×400×4，全 `0xFF000000`） | 明文 |
 | `0x0F4590`–`0x174590` | **`0x80000` = 512 KiB** | 二级引导描述符 + 主固件（含 ELF32 SPARC） | **AES-128-ECB** |
 
 ### 2.1 头部字节
@@ -77,7 +77,7 @@ record := u8 tag | u24 len_le | payload
 |---|---|
 | `0x49C4` | `GIT VERSION: CLEAN 2016-06-09 ... refs/heads/temp_proposed_golden_driver_ma2450` |
 | `0x101474` | **`G25_MainFW_1.9.1\n`**（镜像内真实版本串） |
-| `0x101485` | `ELF32 / LSB / ET_EXEC / EM_SPARC`（`main.elf` 描述符） |
+| `0x101485` | 一段 **SHAVE 动态程序**的 ELF（`.dyn.text` / `.dyn.data`，头部机器类型写作 SPARC），不是主固件，见 [npu-research.md §3](npu-research.md#3-固件里的-shave) |
 | `0x174558` | `OsMV0212.c`（板级名 MV0212） |
 | 全文 | `RTEMS 4.11.99.0 (MYRIAD2/w/FPU/ma2x5x)`、`Configuring imx214M10MO camera and datapath`、`LcdGeneric/leon/Lcd.c`、`MCCI` USB 栈 |
 

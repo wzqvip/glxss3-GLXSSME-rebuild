@@ -66,7 +66,7 @@ PC 端调试统一入口：[`code/glxss.py`](../code/glxss.py)（单文件 CLI�
 → [ch-firmware.md](ch-firmware.md) → [firmware-boot-protocol.md](firmware-boot-protocol.md) → [firmware-extraction.md](firmware-extraction.md) → [vendor-flash-capture.md](vendor-flash-capture.md)
 
 **我想榨干这颗芯片（NPU）**
-→ [ch-npu.md](ch-npu.md) → [soc-myriad2.md](soc-myriad2.md) → [open-questions.md](open-questions.md)
+→ [ch-npu.md](ch-npu.md) → [npu-research.md](npu-research.md) → [soc-myriad2.md](soc-myriad2.md) → [open-questions.md](open-questions.md)
 
 **设备不出图了**
 → [device-recovery.md §1 三态判定](device-recovery.md#1-三态判定表30-秒分清) → [ch-firmware.md §7](ch-firmware.md#7-半死现象与恢复-sop)
