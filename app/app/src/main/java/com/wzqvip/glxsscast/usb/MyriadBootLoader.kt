@@ -105,7 +105,9 @@ object MyriadBootLoader {
         dev: UsbDevice,
         imgFile: File,
         progress: (Int, String) -> Unit,
-        done: (Boolean, String) -> Unit
+        done: (Boolean, String) -> Unit,
+        /** true = 镜像本身是明文，不解密尾部 */
+        raw: Boolean = false
     ) {
         // done 只回调一次：提前返回/异常/传输失败都可能落到回调上
         val finished = AtomicBoolean(false)
@@ -134,13 +136,13 @@ object MyriadBootLoader {
                     finish(false, "引导模式设备已拔出（03E7:2150 不在设备列表里）")
                     return@Thread
                 }
-                val raw = imgFile.readBytes()
+                val bytes = imgFile.readBytes()
                 Oplog.logf(
                     "BOOT", "flash start dev=%s img=%s bytes=%d",
-                    dev.deviceName, imgFile.name, raw.size
+                    dev.deviceName, imgFile.name, bytes.size
                 )
-                safeProgress(progress, 0, "读取固件 ${raw.size} 字节")
-                val img = prepareImage(raw)
+                safeProgress(progress, 0, "读取固件 ${bytes.size} 字节")
+                val img = if (raw) bytes else prepareImage(bytes)
 
                 conn = try {
                     usb.openDevice(dev)

@@ -89,7 +89,7 @@ class UsbLink private constructor(private val ctx: Context) {
     fun findDevice(): UsbDevice? = try {
         val list = usb.deviceList.values
         list.firstOrNull { it.vendorId == VID && it.productId == PID }
-            ?: list.firstOrNull { it.vendorId == VID }
+            ?: list.firstOrNull { it.vendorId == VID && it.productId != com.wzqvip.glxsscast.diag.G26Probe.PID }
     } catch (t: Throwable) {
         Oplog.logf("CONN", "findDevice 失败 %s: %s", t.javaClass.simpleName, t.message)
         null

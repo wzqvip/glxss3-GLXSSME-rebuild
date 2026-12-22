@@ -404,7 +404,7 @@ class UvcCamera(private val ctx: Context) {
     fun findDevice(): UsbDevice? {
         val list = usb.deviceList.values
         return list.firstOrNull { it.vendorId == VID && it.productId == PID }
-            ?: list.firstOrNull { it.vendorId == VID }
+            ?: list.firstOrNull { it.vendorId == VID && it.productId != com.wzqvip.glxsscast.diag.G26Probe.PID }
     }
 
     fun hasPermission(dev: UsbDevice): Boolean = usb.hasPermission(dev)

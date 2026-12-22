@@ -61,6 +61,9 @@ class DebugReceiver : BroadcastReceiver() {
                 "flash_boot" -> bg("ExpFlash") {
                     Log.i(TAG, ExpHarness.flashBoot(app, intent.getStringExtra("img")))
                 }
+                "g26_boot" -> bg("ExpG26") { Log.i(TAG, "G26 " + G26Probe.arm(app, "g26.img")) }
+                "g26_version" -> bg("ExpG26") { G26Probe.version(app).lines().forEach { Log.i(TAG, "G26 $it") } }
+                "g26_reboot" -> bg("ExpG26") { G26Probe.reboot(app).lines().forEach { Log.i(TAG, "G26 $it") } }
                 "system_reset" -> bg("ExpReset") { Log.i(TAG, ExpHarness.systemReset(app)) }
                 "bright", "mode", "screen", "roll", "autobright", "led", "status" -> {
                     val v = intent.getIntExtra("value", 0)

@@ -374,6 +374,7 @@ class MainActivity : ComponentActivity() {
                     !granted -> status = "USB 权限被拒绝"
                     // 引导模式设备：继续灌固件（不能当正常设备连接）
                     dev.vendorId == com.wzqvip.glxsscast.usb.MyriadBootLoader.BOOT_VID -> autoFlashBoot(dev)
+                    dev.productId == com.wzqvip.glxsscast.diag.G26Probe.PID -> status = "G26 固件（仅调试）"
                     else -> connect(dev)
                 }
             } catch (t: Throwable) {
@@ -418,6 +419,9 @@ class MainActivity : ComponentActivity() {
                             // 掉回引导模式 = 固件崩溃复位；先把最后 200 条操作固化下来
                             Oplog.dumpCrash("boot_mode_03e7(attach)")
                             autoFlashBoot(dev)
+                        } else if (dev.productId == com.wzqvip.glxsscast.diag.G26Probe.PID) {
+                            status = "G26 固件已启动（仅调试）"
+                            Oplog.log("CONN", "G26 固件已枚举 2e09:0041，不连接")
                         } else if (dev.vendorId == UsbLink.VID) {
                             status = "检测到眼镜（2e09:%04x），自动连接…".format(dev.productId)
                             connect(dev)
@@ -907,6 +911,17 @@ class MainActivity : ComponentActivity() {
             if (!usb.hasPermission(dev)) {
                 status = "引导模式设备，请求 USB 权限…"
                 requestPermissionSafe(dev)
+                return
+            }
+            com.wzqvip.glxsscast.diag.G26Probe.take()?.let { img ->
+                flashing.set(true)
+                lastFlashDeviceId = dev.deviceId
+                status = "试启动 ${img.name}…"
+                com.wzqvip.glxsscast.usb.MyriadBootLoader.flash(this, dev, img, { _, _ -> }, { ok, msg ->
+                    lastFlashFinishedAt = System.currentTimeMillis()
+                    flashing.set(false)
+                    Oplog.logf("CONN", "G26 试启动 ok=%b: %s", ok, msg)
+                }, raw = true)
                 return
             }
             status = "检测到引导模式，准备固件…"

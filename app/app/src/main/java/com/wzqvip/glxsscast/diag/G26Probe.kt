@@ -1,0 +1,109 @@
+package com.wzqvip.glxsscast.diag
+
+import android.content.Context
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import com.wzqvip.glxsscast.usb.UsbLink
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * G26 固件试启动（仅调试命令用，协议见 docs/npu-research.md §4.2）。
+ *
+ * 只发两个命令：2 = 读版本，1 = 重启回引导模式。
+ * **不要发 6 / 0x16**：那是写序列号 / 工厂号，会写 EEPROM。
+ */
+object G26Probe {
+    const val PID = 0x0041
+    private const val CMD_REBOOT = 1
+    private const val CMD_VERSION = 2
+
+    /** 下一次进引导模式时改灌这个镜像；只生效一次，之后照常灌 G25 */
+    @Volatile private var armed: File? = null
+
+    fun arm(ctx: Context, name: String): String {
+        val f = File(ctx.filesDir, name)
+        if (!f.isFile) return "找不到 ${f.path}"
+        armed = f
+        return "已准备 ${f.name}（${f.length()} B），" + ExpHarness.systemReset(ctx)
+    }
+
+    @Synchronized
+    fun take(): File? = armed.also { armed = null }
+
+    fun find(ctx: Context): UsbDevice? =
+        (ctx.getSystemService(Context.USB_SERVICE) as UsbManager).deviceList.values
+            .firstOrNull { it.vendorId == UsbLink.VID && it.productId == PID }
+
+    fun version(ctx: Context): String = exchange(ctx, CMD_VERSION, ByteArray(260), true)
+
+    fun reboot(ctx: Context): String = exchange(ctx, CMD_REBOOT, ByteArray(4), false)
+
+    internal fun packet(cmd: Int, data: ByteArray): ByteArray {
+        val crc = crc16(data, maxOf(0, data.size - 1024))
+        return ByteBuffer.allocate(12 + data.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0x0D).put(0x0A).put(0x0C).put(cmd.toByte())
+            .putShort(0).putShort(crc.toShort()).putInt(data.size).put(data).array()
+    }
+
+    internal fun crc16(d: ByteArray, from: Int = 0): Int {
+        var c = 0
+        for (i in from until d.size) {
+            c = c xor ((d[i].toInt() and 0xFF) shl 8)
+            repeat(8) { c = if (c and 0x8000 != 0) (c shl 1) xor 0x1021 else c shl 1 }
+            c = c and 0xFFFF
+        }
+        return c
+    }
+
+    private fun exchange(ctx: Context, cmd: Int, data: ByteArray, reply: Boolean): String {
+        val usb = ctx.getSystemService(Context.USB_SERVICE) as UsbManager
+        val dev = find(ctx) ?: return "没有 2E09:0041"
+        if (!usb.hasPermission(dev)) {
+            UsbLink.get(ctx).requestPermission(dev)
+            return "正在请求 USB 权限，同意后重试"
+        }
+        val sb = StringBuilder("${dev.productName} / ${dev.manufacturerName} v${dev.version}\n")
+        var itf: UsbInterface? = null
+        var out: UsbEndpoint? = null
+        var inp: UsbEndpoint? = null
+        for (i in 0 until dev.interfaceCount) {
+            val f = dev.getInterface(i)
+            sb.append("if${f.id} alt${f.alternateSetting} class=${f.interfaceClass}/${f.interfaceSubclass}")
+            var o: UsbEndpoint? = null
+            var n: UsbEndpoint? = null
+            for (e in 0 until f.endpointCount) {
+                val ep = f.getEndpoint(e)
+                sb.append(" ep%02x/t%d/%d".format(ep.address, ep.type, ep.maxPacketSize))
+                if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+                if (ep.direction == UsbConstants.USB_DIR_OUT) o = ep else n = ep
+            }
+            sb.append('\n')
+            if (f.id == 2 && o != null && n != null) { itf = f; out = o; inp = n }
+        }
+        if (itf == null) return sb.append("接口 2 没有成对的 bulk 端点，不发命令").toString()
+        val c = usb.openDevice(dev) ?: return sb.append("打不开设备").toString()
+        try {
+            if (!c.claimInterface(itf, true)) return sb.append("claim 失败").toString()
+            val p = packet(cmd, data)
+            sb.append("发送命令 $cmd -> ${c.bulkTransfer(out, p, p.size, 1000)}/${p.size}\n")
+            if (reply) {
+                val b = ByteArray(4096)
+                for (k in 0 until 4) {
+                    val r = c.bulkTransfer(inp, b, b.size, 700)
+                    if (r <= 0) { sb.append("收 $r\n"); break }
+                    sb.append("收 $r: ").append(b.take(minOf(r, 300)).joinToString("") { "%02x".format(it) })
+                        .append("\n文本: ").append(String(b, 0, r, Charsets.ISO_8859_1).replace(Regex("[^ -~]+"), "·")).append('\n')
+                }
+            }
+            return sb.toString()
+        } finally {
+            c.releaseInterface(itf)
+            c.close()
+        }
+    }
+}
