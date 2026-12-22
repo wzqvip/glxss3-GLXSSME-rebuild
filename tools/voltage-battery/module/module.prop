@@ -1,0 +1,6 @@
+id=voltage_battery
+name=Voltage Battery
+version=1.0
+versionCode=1
+author=wzqvip
+description=直供电用：按电池电压换算系统电量（LG G8X / sm8150，写 battery/capacity）。停用或卸载后恢复原电量计。
