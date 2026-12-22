@@ -1,0 +1,110 @@
+package com.wzqvip.glxsscast.ai
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.wzqvip.glxsscast.uvc.ChoiceRow
+import java.io.File
+
+/**
+ * @param usbOpen 普通固件已连接
+ * @param openCamera 打开摄像头（已打开时无动作）
+ * @param beforeAi 换固件前停掉投屏、录像和摄像头
+ */
+@Composable
+fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzqvip.glxsscast.uvc.UvcCamera?, beforeAi: () -> Unit) {
+    val ctx = LocalContext.current
+    val small = MaterialTheme.typography.bodySmall
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = { if (AiLab.scanning) AiLab.stopAll() else { openCamera(); AiLab.startScan(camera) } },
+            enabled = AiLab.scanning || (usbOpen && !AiLab.aiOn),
+            modifier = Modifier.weight(1f)
+        ) { Text(if (AiLab.scanning) "停止扫码" else "扫码") }
+        Button(
+            onClick = { if (AiLab.aiOn) AiLab.stopAll() else { beforeAi(); AiLab.startAi(ctx) } },
+            enabled = AiLab.aiOn || (usbOpen && !AiLab.scanning && AiLab.missing(ctx).isEmpty()),
+            modifier = Modifier.weight(1f)
+        ) { Text(if (AiLab.aiOn) "退出 AI 固件" else "启动 AI 固件") }
+    }
+    if (AiLab.status.isNotEmpty()) Text(AiLab.status, style = MaterialTheme.typography.bodyMedium)
+    if (AiLab.aiOn) {
+        ChoiceRow("识别", listOf("二维码", "数字"), AiLab.mode) { AiLab.mode = it }
+        AiLab.preview?.let {
+            Image(it.asImageBitmap(), "眼镜摄像头画面", Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+        }
+    } else if (AiLab.leftover(ctx)) {
+        OutlinedButton(onClick = { AiLab.restoreNormal(ctx) }, modifier = Modifier.fillMaxWidth()) { Text("恢复普通固件") }
+    }
+    if (AiLab.info.isNotEmpty()) Text(AiLab.info, style = small)
+    for (t in AiLab.results) {
+        val url = AiLab.link(t)
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+            Text(t, Modifier.weight(1f), style = small, maxLines = 4)
+            Button(onClick = {
+                if (url != null) {
+                    try {
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(ctx, "没有能打开链接的应用", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                        .setPrimaryClip(ClipData.newPlainText("二维码", t))
+                    Toast.makeText(ctx, "已复制", Toast.LENGTH_SHORT).show()
+                }
+            }) { Text(if (url != null) "打开" else "复制") }
+        }
+    }
+    Text(
+        "扫码：手机解码，不换固件。\nAI 固件：临时换成 G26 固件，在眼镜里识别；期间投屏、拍照和传感器不能用，退出后自动恢复。",
+        style = small
+    )
+
+    var refresh by remember { mutableIntStateOf(0) }
+    val miss = remember(refresh) { AiLab.missing(ctx) }
+    if (miss.isNotEmpty()) {
+        var target by remember { mutableStateOf("") }
+        val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null || target.isEmpty()) return@rememberLauncherForActivityResult
+            val ok = runCatching {
+                val tmp = File(ctx.filesDir, "$target.tmp")
+                ctx.contentResolver.openInputStream(uri)!!.use { i -> tmp.outputStream().use { i.copyTo(it) } }
+                check(tmp.length() in 1000..(40L shl 20)) { "大小不对" }
+                check(tmp.renameTo(File(ctx.filesDir, target)))
+            }.isSuccess
+            Toast.makeText(ctx, if (ok) "已导入" else "导入失败", Toast.LENGTH_SHORT).show()
+            refresh++
+        }
+        Text("AI 固件需要自备两个原厂文件（不随 App 分发）：G26 固件和 QRScanner.bin。", style = small)
+        for (m in miss) OutlinedButton(
+            onClick = { target = m; pick.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()
+        ) { Text(if (m == AiLab.FW) "导入 G26 固件（.img）" else "导入 QRScanner.bin") }
+    }
+}

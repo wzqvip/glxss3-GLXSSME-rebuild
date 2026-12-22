@@ -39,4 +39,15 @@ class G26AiTest {
         assertEquals(65504f, G26Ai.half(0x7BFF), 0f)
         assertEquals(5.9604645e-8f, G26Ai.half(1), 0f)
     }
+
+    @Test fun halfRoundTrip() {
+        for (h in 0x0400..0x7BFF) assertEquals(h, G26Ai.toHalf(G26Ai.half(h)))
+        assertEquals(0xBC00, G26Ai.toHalf(-1f))
+        assertEquals(0, G26Ai.toHalf(0f))
+    }
+
+    @Test fun onlyWebLinksOpen() {
+        assertEquals("https://a.b/c", AiLab.link(" https://a.b/c "))
+        for (s in listOf("javascript:alert(1)", "intent://x", "tel:123", "看 https://a.b")) assertEquals(null, AiLab.link(s))
+    }
 }

@@ -393,7 +393,7 @@ class MainActivity : ComponentActivity() {
                     !granted -> status = "USB 权限被拒绝"
                     // 引导模式设备：继续灌固件（不能当正常设备连接）
                     dev.vendorId == com.wzqvip.glxsscast.usb.MyriadBootLoader.BOOT_VID -> autoFlashBoot(dev)
-                    dev.productId == com.wzqvip.glxsscast.diag.G26Probe.PID -> status = "G26 固件（仅调试）"
+                    dev.productId == com.wzqvip.glxsscast.diag.G26Probe.PID -> status = "AI 固件（G26）运行中"
                     else -> connect(dev)
                 }
             } catch (t: Throwable) {
@@ -439,7 +439,7 @@ class MainActivity : ComponentActivity() {
                             Oplog.dumpCrash("boot_mode_03e7(attach)")
                             autoFlashBoot(dev)
                         } else if (dev.productId == com.wzqvip.glxsscast.diag.G26Probe.PID) {
-                            status = "G26 固件已启动（仅调试）"
+                            status = "AI 固件（G26）运行中"
                             Oplog.log("CONN", "G26 固件已枚举 2e09:0041，不连接")
                         } else if (dev.vendorId == UsbLink.VID) {
                             status = "检测到眼镜（2e09:%04x），自动连接…".format(dev.productId)
@@ -3638,6 +3638,18 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun AdvancedTab() {
         Note("诊断和测试用，平时不用动。")
+        Fold("扫码和 AI 实验") {
+            com.wzqvip.glxsscast.ai.AiLabSection(
+                usbOpen = usbOpen,
+                openCamera = { showUvc = true },
+                camera = { activeUvc },
+                beforeAi = {
+                    if (recorder.isRecording) runCatching { stopRecording() }
+                    if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
+                    showUvc = false
+                }
+            )
+        }
         Fold("眼镜状态和版本") {
             Row(
                 Modifier.fillMaxWidth(),

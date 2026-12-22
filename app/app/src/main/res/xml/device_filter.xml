@@ -4,5 +4,7 @@
     <usb-device vendor-id="11785" product-id="48" />
     <!-- 引导模式：03E7:2150 (Intel Movidius Myriad 2 boot ROM) -->
     <usb-device vendor-id="999" product-id="8528" />
+    <!-- G26 固件（高级页的 AI 实验） -->
+    <usb-device vendor-id="11785" product-id="65" />
 </resources>
 

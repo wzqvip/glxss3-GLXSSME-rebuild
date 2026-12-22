@@ -228,6 +228,14 @@ class G26Ai private constructor(
             return r
         }
 
+        /** float → fp16（就近取整，超范围截到最大值，过小归零） */
+        fun toHalf(v: Float): Int {
+            val b = java.lang.Float.floatToIntBits(v.coerceIn(-65504f, 65504f))
+            val s = (b ushr 16) and 0x8000
+            val m = (b and 0x7FFFFFFF) + 0x1000
+            return if (m < 0x38800000) s else s or ((m - 0x38000000) ushr 13)
+        }
+
         internal fun half(h: Int): Float {
             val e = (h shr 10) and 31
             val m = h and 1023

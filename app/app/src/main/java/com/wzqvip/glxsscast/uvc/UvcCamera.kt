@@ -1797,6 +1797,26 @@ class UvcCamera(private val ctx: Context) {
         }
     }
 
+    class Luma(val data: ByteArray, val width: Int, val height: Int)
+
+    /** 最近一帧的亮度平面副本（扫码用）；没有新画面时返回 null */
+    fun lumaCopy(): Luma? {
+        if (SystemClock.elapsedRealtime() - lastFrameAt > 2000) return null
+        synchronized(rawLock) {
+            val n = lastRawW * lastRawH
+            if (n > 0 && lastRawLen >= n) return Luma(lastRaw.copyOf(n), lastRawW, lastRawH)
+        }
+        val b = snapshotBitmap() ?: return null
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        val r = Luma(ByteArray(px.size) { i ->
+            val p = px[i]
+            (((p shr 16 and 255) * 77 + (p shr 8 and 255) * 150 + (p and 255) * 29) shr 8).toByte()
+        }, b.width, b.height)
+        b.recycle()
+        return r
+    }
+
     /** GPU 模式：从最近一帧原始 YUV 现转一张 Bitmap（只在拍照时付这一次 CPU） */
     private fun rawSnapshot(): Bitmap? = try {
         synchronized(rawLock) {

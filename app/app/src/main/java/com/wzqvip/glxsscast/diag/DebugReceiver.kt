@@ -97,6 +97,15 @@ class DebugReceiver : BroadcastReceiver() {
                     ExpHarness.writeStats(app)
                 }
                 "uvc_close" -> bg("ExpUvcClose") { ExpHarness.uvcClose() }
+                // 扫码看到的那一帧亮度图 → files/luma.pgm
+                "luma_dump" -> bg("ExpLuma") {
+                    val l = ExpHarness.uiCamera?.lumaCopy()
+                    if (l != null) java.io.File(app.filesDir, "luma.pgm").outputStream().use {
+                        it.write("P5\n${l.width} ${l.height}\n255\n".toByteArray())
+                        it.write(l.data)
+                    }
+                    Log.i(TAG, "luma ${l?.width}x${l?.height}")
+                }
                 "uvc_rawdump" -> Log.i(TAG, ExpHarness.uvcRawDump(app, intent.getIntExtra("n", 3)))
                 "uvc_bulk" -> bg("ExpUvcBulk") { Log.i(TAG, ExpHarness.uvcBulk(app)) }
                 "uvc_snapshot" -> bg("ExpUvcSnap") { Log.i(TAG, ExpHarness.uvcSnapshot()) }
