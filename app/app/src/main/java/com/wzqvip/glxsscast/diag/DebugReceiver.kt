@@ -80,14 +80,14 @@ class DebugReceiver : BroadcastReceiver() {
                         app, intent.getIntExtra("mode", 1) == 1, intent.getIntExtra("cam", 1) == 1, intent.getIntExtra("sec", 5)
                     ) { Log.i(TAG, "G26 $it") }
                 }
-                // 用 files 里的图片试手势识别，不需要眼镜：--es img a.png
+                // 用 files 里的图片试手势识别，不需要眼镜：--es img a.png [--ez gpu false] [--ei hands 1]
                 "hand_test" -> bg("ExpHand") {
                     val bmp = android.graphics.BitmapFactory.decodeFile(java.io.File(app.filesDir, intent.getStringExtra("img") ?: "hand.png").path)
-                    com.wzqvip.glxsscast.ai.HandTracker(app).use { h ->
-                        repeat(5) {
+                    com.wzqvip.glxsscast.ai.HandTracker(app, intent.getIntExtra("hands", 2), intent.getBooleanExtra("gpu", true)).use { h ->
+                        repeat(20) {
                             val t = System.nanoTime()
                             val r = h.track(bmp)
-                            Log.i(TAG, "手势 ${r.joinToString { "${it.gesture.ifEmpty { "手" }} %.2f 腕(%.2f,%.2f) 食指尖(%.2f,%.2f)".format(it.score, it.x[0], it.y[0], it.x[8], it.y[8]) }} ${(System.nanoTime() - t) / 1000000} ms")
+                            Log.i(TAG, "手势 gpu=${h.gpu} ${r.joinToString { "${it.gesture.ifEmpty { "手" }} %.2f 腕(%.2f,%.2f) 食指尖(%.2f,%.2f)".format(it.score, it.x[0], it.y[0], it.x[8], it.y[8]) }} ${(System.nanoTime() - t) / 1000000} ms")
                         }
                     }
                 }

@@ -4,20 +4,39 @@ import android.content.Context
 import android.graphics.Bitmap
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizer
+import com.wzqvip.glxsscast.diag.Oplog
 
 /** 手势和手指关节：MediaPipe，在手机上算。只支持 64 位 ARM（安装包只带了这一种库） */
-class HandTracker(ctx: Context) : AutoCloseable {
+class HandTracker(ctx: Context, private val count: Int = 2, useGpu: Boolean = true) : AutoCloseable {
     /** 21 个关节，坐标 0–1；[gesture] 为空表示不是已知手势 */
     class Hand(val x: FloatArray, val y: FloatArray, val gesture: String, val score: Float)
 
-    private val rec = GestureRecognizer.createFromOptions(
+    /** 正在用 GPU */
+    val gpu: Boolean
+    private val rec: GestureRecognizer
+
+    init {
+        var g = useGpu
+        rec = try {
+            create(ctx, g)
+        } catch (e: RuntimeException) {
+            if (!g) throw e
+            Oplog.logf("AI", "手势不能用 GPU，改用 CPU：%s", e.message)
+            g = false
+            create(ctx, false)
+        }
+        gpu = g
+    }
+
+    private fun create(ctx: Context, gpu: Boolean) = GestureRecognizer.createFromOptions(
         ctx,
         GestureRecognizer.GestureRecognizerOptions.builder()
-            .setBaseOptions(BaseOptions.builder().setModelAssetPath(MODEL).build())
+            .setBaseOptions(BaseOptions.builder().setModelAssetPath(MODEL).setDelegate(if (gpu) Delegate.GPU else Delegate.CPU).build())
             .setRunningMode(RunningMode.VIDEO)
-            .setNumHands(2)
+            .setNumHands(count)
             .build()
     )
     private var last = 0L

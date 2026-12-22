@@ -61,6 +61,12 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         if (AiLab.mode == AiLab.MODE_OBJECT) {
             TypePicker()
         }
+        if (AiLab.mode == AiLab.MODE_POSE && !AiLab.zoom) {
+            ChoiceRow("速度", listOf("快", "看得远"), if (AiLab.poseFar) 1 else 0) { AiLab.poseFar = it == 1 }
+        }
+        if (AiLab.mode == AiLab.MODE_HAND) {
+            ChoiceRow("手数", listOf("一只（快）", "两只"), AiLab.handCount - 1) { AiLab.handCount = it + 1 }
+        }
         if (AiLab.mode != AiLab.MODE_QR) {
             ChoiceRow("范围", listOf("全画面", "中间放大"), if (AiLab.zoom) 1 else 0) { AiLab.zoom = it == 1 }
         }
@@ -92,7 +98,7 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         }
     }
     Text(
-        "扫码：手机解码，不换固件。\nAI 固件：临时换成 G26 固件，二维码、物体、骨骼在眼镜里识别，手势由手机识别；结果可以显示在眼镜里；期间投屏、拍照和传感器不能用，退出后自动恢复。",
+        "扫码：手机解码，不换固件。\nAI 固件：临时换成 G26 固件，二维码、物体、骨骼在眼镜里识别，手势由手机识别；结果可以显示在眼镜里；期间投屏、拍照和传感器不能用，退出后自动恢复。\n觉得标记跟不上：“眼镜”选“只有标记”，物体和骨骼识别会快一些。",
         style = small
     )
 

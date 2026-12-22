@@ -55,21 +55,19 @@ object AiLab {
     var types by mutableStateOf(SsdDecoder.ALL)
     /** 物体、骨骼和手势只看画面正中的一半（宽高各一半），小的、远的更容易认出 */
     var zoom by mutableStateOf(false)
+    /** 骨骼用大一点的输入：能认出更远的人，但慢约一半 */
+    var poseFar by mutableStateOf(false)
+    /** 手势最多跟几只手。只跟一只时，跟上以后不用每帧重新找手，快约 40% */
+    var handCount by mutableStateOf(1)
     var info by mutableStateOf("")
         private set
     var preview by mutableStateOf<Bitmap?>(null, androidx.compose.runtime.neverEqualPolicy())
         private set
-    /** 叠在画面上的标记，坐标 0–1；线的两端会画圆点 */
-    private data class Line(val x0: Float, val y0: Float, val x1: Float, val y1: Float)
-    private data class Marks(val boxes: List<Pair<RectF, String>> = emptyList(), val lines: List<Line> = emptyList())
-
     val results = mutableStateListOf<String>()
 
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
     @Volatile private var stop = false
     private var worker: Thread? = null
-    /** 有新的摄像头画面（由画面锁保护） */
-    private var fresh = false
 
     private fun post(block: () -> Unit) = ui.post(block)
     private fun say(s: String) {
@@ -211,43 +209,133 @@ object AiLab {
     }
 
     private fun run(app: Context, ai: G26Ai) {
-        val lock = Object()
-        val latest = ByteArray(G26Ai.FRAME_BYTES)
-        var seq = 0
-        if (!ai.startVideo { d, o -> synchronized(lock) { System.arraycopy(d, o, latest, 0, latest.size); seq++; fresh = true; lock.notifyAll() } }) {
-            say("摄像头打不开"); return
-        }
-        synchronized(lock) { if (seq == 0) lock.wait(5000) }
-        if (seq == 0) { say("摄像头没有画面"); return }
-        val frame = ByteArray(G26Ai.FRAME_BYTES)
+        val cam = Camera()
+        if (!ai.startVideo { d, o -> cam.put(d, o) }) { say("摄像头打不开"); return }
+        if (cam.take(5000) == 0L) { say("摄像头没有画面"); return }
         val glass = Glass(ai)
-        try { loop(app, ai, lock, latest, frame, glass) } finally { glass.off() }
+        val follower = Follower()
+        val alive = java.util.concurrent.atomic.AtomicBoolean(true)
+        // 眼镜上的标记每帧视频更新一次；手机预览单独画，不拖慢它
+        val threads = listOf(
+            Thread({ follow(cam, glass, follower, alive) }, "AiFollow"),
+            Thread({ showPreview(cam, follower, alive) }, "AiPreview")
+        )
+        threads.forEach { it.isDaemon = true; it.start() }
+        try { loop(app, ai, cam, glass, follower) } finally {
+            alive.set(false)
+            threads.forEach { it.join(1500) }
+            glass.off()
+        }
     }
 
-    /** 眼镜屏幕：只在设置或内容变化时才发命令 */
+    /** 最新一帧视频 */
+    private class Camera {
+        val data = ByteArray(G26Ai.FRAME_BYTES)
+        private var time = 0L
+
+        @Synchronized
+        fun put(d: ByteArray, o: Int) {
+            System.arraycopy(d, o, data, 0, data.size)
+            time = maxOf(time + 1, android.os.SystemClock.uptimeMillis())
+            (this as Object).notifyAll()
+        }
+
+        /** 等比 [after] 更新的一帧，在锁里交给 [use]。返回它到达手机的时间，等不到返回 0 */
+        @Synchronized
+        fun take(ms: Long, after: Long = 0, use: (ByteArray) -> Unit = {}): Long {
+            val end = android.os.SystemClock.uptimeMillis() + ms
+            while (time <= after) {
+                val left = end - android.os.SystemClock.uptimeMillis()
+                if (left <= 0) return 0
+                (this as Object).wait(left)
+            }
+            use(data)
+            return time
+        }
+    }
+
+    private fun follow(cam: Camera, glass: Glass, follower: Follower, alive: java.util.concurrent.atomic.AtomicBoolean) = guarded("跟踪") {
+        var seen = 0L
+        var n = 0; var flow = 0L; var late = 0L
+        var since = android.os.SystemClock.uptimeMillis()
+        while (alive.get()) {
+            var gray: Gray? = null
+            val t = cam.take(500, seen) { gray = Gray.of(it) }
+            if (t == 0L) continue
+            seen = t
+            val t0 = System.nanoTime()
+            follower.video(gray!!, t)
+            flow += System.nanoTime() - t0
+            glass.draw(follower.now(if (screen == SCREEN_CAMERA) LEAD else LEAD * 2))
+            val now = android.os.SystemClock.uptimeMillis()
+            late += now - t
+            n++
+            if (now - since >= 5000) {
+                Oplog.logf("AI", "标记 %.1f 帧/秒，跟踪 %d ms，画面到手机后 %d ms 送出 %s", n * 1000f / (now - since), flow / n / 1_000_000, late / n, follower.report())
+                n = 0; flow = 0; late = 0; since = now
+            }
+        }
+    }
+
+    private fun showPreview(cam: Camera, follower: Follower, alive: java.util.concurrent.atomic.AtomicBoolean) = guarded("预览") {
+        val f = ByteArray(G26Ai.FRAME_BYTES)
+        val pen = pen()
+        var seen = 0L
+        while (alive.get()) {
+            val t = cam.take(500, seen) { System.arraycopy(it, 0, f, 0, f.size) }
+            if (t == 0L) continue
+            seen = t
+            val bmp = picture(f)
+            drawMarks(Canvas(bmp), follower.now(0f), bmp.width, bmp.height, 0, pen)
+            post { if (alive.get()) preview = bmp }
+            Thread.sleep(30)
+        }
+    }
+
+    private fun guarded(name: String, block: () -> Unit) {
+        try { block() } catch (t: Throwable) { Oplog.logf("AI", "%s线程异常 %s: %s", name, t.javaClass.simpleName, t.message) }
+    }
+
+    /** 眼镜屏幕。[set] 要等回包，只能在识别线程里调；[draw] 只发不收，在跟踪线程里调 */
     private class Glass(private val ai: G26Ai) {
-        private var shown = SCREEN_OFF
-        private var last: Marks? = null
+        @Volatile private var shown = SCREEN_OFF
         private val bmp = Bitmap.createBitmap(G26Ai.SCREEN_W, G26Ai.SCREEN_H, Bitmap.Config.ARGB_8888)
         private val px = IntArray(G26Ai.SCREEN_W * G26Ai.SCREEN_H)
         private val yuv = ByteArray(G26Ai.SCREEN_BYTES)
+        private val pen = pen()
+        /** 上一张图里有内容的行 */
+        private var top = 0
+        private var bottom = G26Ai.SCREEN_H
+        private var blank = false
+        @Volatile private var redraw = true
 
-        fun update(want: Int, marks: Marks) {
-            if (want != shown) {
-                val ok = if (want == SCREEN_OFF) ai.screen(false) else {
-                    (shown != SCREEN_OFF || ai.screen(true)) && ai.screenCamera(want == SCREEN_CAMERA)
-                }
-                Oplog.logf("AI", "眼镜屏幕 %d -> %d %s", shown, want, if (ok) "成功" else "失败")
-                shown = want
-                last = null
+        fun set(want: Int) {
+            if (want == shown) return
+            val ok = if (want == SCREEN_OFF) ai.screen(false) else {
+                (shown != SCREEN_OFF || ai.screen(true)) && ai.screenCamera(want == SCREEN_CAMERA)
             }
-            if (want == SCREEN_OFF || marks == last) return
-            last = marks
+            Oplog.logf("AI", "眼镜屏幕 %d -> %d %s", shown, want, if (ok) "成功" else "失败")
+            shown = want
+            redraw = true
+        }
+
+        fun draw(marks: List<Mark>) {
+            if (shown == SCREEN_OFF) return
+            if (redraw) { redraw = false; blank = false }
+            // 没有标记时只需要清一次
+            if (marks.isEmpty() && blank) return
+            blank = marks.isEmpty()
             bmp.eraseColor(0)
             // 固件把 16:9 画面缩到 640×360 居中，上下各留 20 行
-            drawMarks(Canvas(bmp), marks, G26Ai.SCREEN_W, 360, 20)
-            bmp.getPixels(px, 0, G26Ai.SCREEN_W, 0, 0, G26Ai.SCREEN_W, G26Ai.SCREEN_H)
-            G26Ai.screenYuv(px, yuv)
+            val (a, b) = drawMarks(Canvas(bmp), marks, G26Ai.SCREEN_W, 360, 20, pen)
+            // 只转换新旧内容占到的行
+            val from = minOf(a, top) and 1.inv()
+            val to = (maxOf(b, bottom) + 1) and 1.inv()
+            if (to > from) {
+                bmp.getPixels(px, from * G26Ai.SCREEN_W, G26Ai.SCREEN_W, 0, from, G26Ai.SCREEN_W, to - from)
+                G26Ai.screenYuv(px, yuv, from, to)
+            }
+            top = a; bottom = b
             ai.screenFrame(yuv)
         }
 
@@ -257,12 +345,14 @@ object AiLab {
         }
     }
 
-    private fun loop(app: Context, ai: G26Ai, lock: Object, latest: ByteArray, frame: ByteArray, glass: Glass) {
+    private fun loop(app: Context, ai: G26Ai, cam: Camera, glass: Glass, follower: Follower) {
         var fails = 0
         var sent = 0
+        val frame = ByteArray(G26Ai.FRAME_BYTES)
         while (!stop) {
+            follower.clear()
             if (mode == MODE_HAND) {
-                if (!hands(app, lock, latest, frame, glass)) return
+                if (!hands(app, cam, frame, glass, follower)) return
                 continue
             }
             if (mode == MODE_QR && !File(app.filesDir, QR_MODEL).isFile) {
@@ -272,8 +362,12 @@ object AiLab {
             }
             val m = mode
             val z = zoom && m != MODE_QR
+            val far = poseFar
+            // 放大后人已经够大，用快的就行
+            val pose = if (far && !z) PoseDecoder.FAR else PoseDecoder.FAST
             val body = if (m != MODE_QR) {
-                G26Ai.loadBody(app.assets.open(if (m == MODE_OBJECT) OBJECT_MODEL else POSE_MODEL).use { it.readBytes() }, if (z) G26Ai.SRC_HOST else G26Ai.SRC_CAMERA, if (z) 2 else 1)
+                G26Ai.loadBody(app.assets.open(if (m == MODE_OBJECT) OBJECT_MODEL else POSE_MODEL).use { it.readBytes() }, if (z) G26Ai.SRC_HOST else G26Ai.SRC_CAMERA, if (z) 2 else 1,
+                    size = if (m == MODE_POSE) pose.w to pose.h else null)
             } else {
                 G26Ai.loadBody(File(app.filesDir, QR_MODEL).readBytes(), G26Ai.SRC_CAMERA, 1, keepFrame = true)
             }
@@ -287,20 +381,23 @@ object AiLab {
             say(when (m) { MODE_QR -> "眼镜正在找二维码"; MODE_POSE -> "眼镜正在找人体骨骼"; else -> "眼镜正在识别物体" })
             var names = ""
             var shown = emptyList<SsdDecoder.Hit>()
-            var body0 = emptyList<PoseDecoder.Pose>()
+            var crowd = emptyList<PoseDecoder.Pose>()
             var missed = 0
-            var t = System.nanoTime()
-            while (!stop && mode == m && (m == MODE_QR || zoom == z)) {
-                val boxes = ArrayList<Pair<RectF, String>>()
-                val lines = ArrayList<Line>()
+            var last = android.os.SystemClock.uptimeMillis()
+            while (!stop && mode == m && (m == MODE_QR || zoom == z) && (m != MODE_POSE || poseFar == far)) {
+                glass.set(screen)
+                val marks = ArrayList<Mark>()
+                // 眼镜自己取画面时，它看的是上一次结果出来后不久的那一帧
+                var stamp = last + CAMERA_LAG
                 if (z) {
-                    synchronized(lock) { lock.wait(500); System.arraycopy(latest, 0, frame, 0, frame.size) }
+                    stamp = cam.take(500) { System.arraycopy(it, 0, frame, 0, frame.size) }
                     val t0 = System.nanoTime()
-                    val input = if (m == MODE_POSE) G26Ai.centerInput(frame, PoseDecoder.W, PoseDecoder.H)
+                    val input = if (m == MODE_POSE) G26Ai.centerInput(frame, pose.w, pose.h)
                     else G26Ai.centerInput(frame, SsdDecoder.SIZE, SsdDecoder.SIZE)
                     val t1 = System.nanoTime()
                     if (!ai.send(SERVICE, G26Ai.FRAME, input)) { say("USB 已断开"); return }
                     if (sent++ % 50 == 0) Oplog.logf("AI", "送图：转换 %d ms，发送 %d ms", (t1 - t0) / 1_000_000, (System.nanoTime() - t1) / 1_000_000)
+                    marks += Mark(box = RectF(CENTER), fixed = true)
                 }
                 val r = ai.await(SERVICE, G26Ai.RESULT, 1500)
                 if (r == null) {
@@ -310,51 +407,53 @@ object AiLab {
                     break
                 }
                 fails = 0
-                val ms = (System.nanoTime() - t) / 1_000_000
-                t = System.nanoTime()
+                val now = android.os.SystemClock.uptimeMillis()
+                val ms = now - last
+                last = now
+                var keep = false
                 val line: String
                 if (m == MODE_QR) {
                     if (r.size < 2 + frame.size) continue
                     System.arraycopy(r, 2, frame, 0, frame.size)
                     val det = detections(G26Ai.tensors(r, 2 + frame.size))
                     for ((score, b) in det) {
-                        boxes += b to "%.2f".format(score)
                         val px = b.width() * G26Ai.WIDTH * 0.15f; val py = b.height() * G26Ai.HEIGHT * 0.15f
                         val x0 = (b.left * G26Ai.WIDTH - px).toInt().coerceIn(0, G26Ai.WIDTH - 1)
                         val y0 = (b.top * G26Ai.HEIGHT - py).toInt().coerceIn(0, G26Ai.HEIGHT - 1)
                         val x1 = (b.right * G26Ai.WIDTH + px).toInt().coerceIn(x0, G26Ai.WIDTH)
                         val y1 = (b.bottom * G26Ai.HEIGHT + py).toInt().coerceIn(y0, G26Ai.HEIGHT)
                         QrDecoder.decode(frame, G26Ai.WIDTH, x0, y0, x1 - x0, y1 - y0)?.let { found(it) }
+                        marks += Mark("%.2f".format(score), RectF(b))
                     }
                     line = "每帧 $ms ms，找到 ${det.size} 个"
                 } else if (m == MODE_POSE) {
                     val v = G26Ai.tensors(r).firstOrNull()?.data ?: continue
-                    val now = (PoseDecoder.decode(v) ?: run { say("模型输出的长度不对"); return }).filter { it.score >= .15f }
-                    // 偶尔漏掉一两帧时先留着，免得闪
-                    if (now.isNotEmpty() || ++missed > 2) { body0 = now; missed = 0 }
-                    if (!z) synchronized(lock) { System.arraycopy(latest, 0, frame, 0, frame.size) }
-                    if (z) boxes += CENTER to ""
-                    for (p in body0) lines += bones(PoseDecoder.BONES, p.x, p.y, p.s, z)
-                    val s = if (body0.isEmpty()) "没有找到人" else "人 ${body0.size}"
-                    if (s != names) { names = s; Oplog.log("AI", "骨骼：$s，关节 " + body0.joinToString("、") { p -> "${p.s.count { it >= PART }}" }) }
-                    line = "每帧 $ms ms，$s"
+                    val people = PoseDecoder.people(PoseDecoder.decode(v, pose) ?: run { say("模型输出的长度不对"); return }, crowd)
+                    for (p in people) marks += Mark(
+                        x = FloatArray(17) { at(p.x[it], z) }, y = FloatArray(17) { at(p.y[it], z) },
+                        links = PoseDecoder.BONES, show = BooleanArray(17) { p.s[it] >= PART }
+                    )
+                    // 偶尔漏掉一两帧时先留着旧的（它们照样跟着画面走），免得闪
+                    keep = people.isEmpty() && ++missed <= 2
+                    if (people.isNotEmpty()) missed = 0
+                    if (!keep) crowd = people
+                    val s = if (people.isEmpty()) "没有找到人" else "人 ${people.size}"
+                    if (!keep && s != names) { names = s; Oplog.log("AI", "骨骼：$s " + people.joinToString("、") { p -> "%.2f/%d".format(p.score, p.s.count { it >= PART }) }) }
+                    line = "每帧 $ms ms，$names"
                 } else {
                     val v = G26Ai.tensors(r).firstOrNull()?.data ?: continue
                     val all = SsdDecoder.decode(v, 0.35f, types) ?: run { say("模型输出的长度不对"); return }
                     val hits = SsdDecoder.steady(shown.filter { it.type in types }, all)
                     shown = hits
-                    if (!z) synchronized(lock) { System.arraycopy(latest, 0, frame, 0, frame.size) }
-                    if (z) boxes += CENTER to ""
-                    for (h in hits) boxes += RectF(at(h.l, z), at(h.t, z), at(h.r, z), at(h.b, z)) to "${h.name} ${(h.score * 100).toInt()}%"
-                    val now = SsdDecoder.summary(hits)
-                    if (now != names) { names = now; Oplog.log("AI", "物体：" + now.ifEmpty { "无" }) }
-                    line = "每帧 $ms ms，" + now.ifEmpty { "没有找到选中的种类" }
+                    for (h in hits) marks += Mark(
+                        "${h.name} ${(h.score * 100).toInt()}%", RectF(at(h.l, z), at(h.t, z), at(h.r, z), at(h.b, z)), stale = h.missed > 0
+                    )
+                    val s = SsdDecoder.summary(hits)
+                    if (s != names) { names = s; Oplog.log("AI", "物体：" + s.ifEmpty { "无" }) }
+                    line = "每帧 $ms ms，" + s.ifEmpty { "没有找到选中的种类" }
                 }
-                val marks = Marks(boxes, lines)
-                glass.update(screen, marks)
-                val bmp = picture(frame)
-                drawMarks(Canvas(bmp), marks, bmp.width, bmp.height, 0)
-                post { preview = bmp; info = line }
+                if (!keep) follower.put(marks, stamp)
+                post { info = line }
             }
             ai.send(SERVICE, G26Ai.STOP)
             ai.await(SERVICE, G26Ai.STOP, 3000)
@@ -364,50 +463,51 @@ object AiLab {
     private val CENTER = RectF(.25f, .25f, .75f, .75f)
     /** 关节置信度低于这个就不画 */
     private const val PART = .3f
+    /** 眼镜取到的画面，要再过这么久才作为视频到达手机（毫秒，估计值） */
+    private const val CAMERA_LAG = 20
+    /** 标记按移动速度提前这么多秒，抵消视频传到手机、再把标记送回眼镜的时间。
+     * 只显示标记时眼睛直接看实景，没有画面延迟可抵，所以加倍。估计值 */
+    private const val LEAD = .04f
 
     /** 只看中间时，把结果换算回整个画面 */
     private fun at(v: Float, zoomed: Boolean) = if (zoomed) .25f + v / 2 else v
 
-    private fun bones(links: List<Pair<Int, Int>>, x: FloatArray, y: FloatArray, s: FloatArray?, zoomed: Boolean) =
-        links.filter { (a, b) -> s == null || (s[a] >= PART && s[b] >= PART) }
-            .map { (a, b) -> Line(at(x[a], zoomed), at(y[a], zoomed), at(x[b], zoomed), at(y[b], zoomed)) }
-
     /** 手势：不给眼镜上传模型，只取画面，在手机上算。返回 false 表示要结束会话 */
-    private fun hands(app: Context, lock: Object, latest: ByteArray, frame: ByteArray, glass: Glass): Boolean {
+    private fun hands(app: Context, cam: Camera, frame: ByteArray, glass: Glass, follower: Follower): Boolean {
         say("正在载入手势模型…")
-        HandTracker(app).use { tracker ->
-            say("手机正在识别手势")
+        val count = handCount
+        HandTracker(app, count).use { tracker ->
+            say("手机正在识别手势" + if (tracker.gpu) "" else "（GPU 不可用，会慢一些）")
             var names = ""
             var bad = 0
-            var t = System.nanoTime()
-            while (!stop && mode == MODE_HAND) {
-                val got = synchronized(lock) {
-                    fresh = false
-                    lock.wait(500)
-                    if (fresh) System.arraycopy(latest, 0, frame, 0, frame.size)
-                    fresh
-                }
-                if (!got) { if (++bad >= 10) { say("摄像头没有画面"); return false }; continue }
+            var seen = 0L
+            var n = 0; var calc = 0L
+            var last = android.os.SystemClock.uptimeMillis()
+            while (!stop && mode == MODE_HAND && handCount == count) {
+                glass.set(screen)
+                val stamp = cam.take(500, seen) { System.arraycopy(it, 0, frame, 0, frame.size) }
+                if (stamp == 0L) { if (++bad >= 10) { say("摄像头没有画面"); return false }; continue }
                 bad = 0
+                seen = stamp
                 val z = zoom
                 val t0 = System.nanoTime()
                 val hands = tracker.track(picture(frame, z))
-                val calc = (System.nanoTime() - t0) / 1_000_000
-                val marks = Marks(
-                    (if (z) listOf(CENTER to "") else emptyList()) + hands.map { h ->
-                        RectF(at(h.x.min(), z), at(h.y.min(), z), at(h.x.max(), z), at(h.y.max(), z)) to
-                            if (h.gesture.isEmpty()) "手" else "${h.gesture} ${(h.score * 100).toInt()}%"
-                    },
-                    hands.flatMap { bones(HandTracker.BONES, it.x, it.y, null, z) }
+                calc += System.nanoTime() - t0
+                if (++n == 100) { Oplog.logf("AI", "手势计算平均 %d ms", calc / n / 1_000_000); n = 0; calc = 0 }
+                val marks = ArrayList<Mark>()
+                if (z) marks += Mark(box = RectF(CENTER), fixed = true)
+                for (h in hands) marks += Mark(
+                    if (h.gesture.isEmpty()) "手" else "${h.gesture} ${(h.score * 100).toInt()}%",
+                    RectF(at(h.x.min(), z), at(h.y.min(), z), at(h.x.max(), z), at(h.y.max(), z)),
+                    FloatArray(h.x.size) { at(h.x[it], z) }, FloatArray(h.y.size) { at(h.y[it], z) }, HandTracker.BONES
                 )
-                glass.update(screen, marks)
-                val bmp = picture(frame)
-                drawMarks(Canvas(bmp), marks, bmp.width, bmp.height, 0)
-                val now = hands.joinToString("、") { it.gesture.ifEmpty { "手" } }
-                if (now != names) { names = now; Oplog.logf("AI", "手势：%s（计算 %d ms）", now.ifEmpty { "无" }, calc) }
-                val ms = (System.nanoTime() - t) / 1_000_000
-                t = System.nanoTime()
-                post { preview = bmp; info = "每帧 $ms ms，" + now.ifEmpty { "没有找到手" } }
+                follower.put(marks, stamp)
+                val s = hands.joinToString("、") { it.gesture.ifEmpty { "手" } }
+                if (s != names) { names = s; Oplog.log("AI", "手势：" + s.ifEmpty { "无" }) }
+                val now = android.os.SystemClock.uptimeMillis()
+                val ms = now - last
+                last = now
+                post { info = "每帧 $ms ms，" + s.ifEmpty { "没有找到手" } }
             }
         }
         return true
@@ -420,7 +520,8 @@ object AiLab {
             .map { a[it + 2] to RectF(a[it + 3], a[it + 4], a[it + 5], a[it + 6]) }
     }
 
-    private val paint = Paint().apply { color = Color.GREEN; strokeWidth = 3f; textSize = 26f; isAntiAlias = true }
+    /** 每个线程各用一支笔 */
+    private fun pen() = Paint().apply { color = Color.GREEN; strokeWidth = 3f; textSize = 26f; isAntiAlias = true }
 
     /** I420 隔点取样成 640×360；[center] 时改取正中 640×360，不缩小 */
     private fun picture(f: ByteArray, center: Boolean = false): Bitmap {
@@ -434,9 +535,9 @@ object AiLab {
             val l = f[sy * G26Ai.WIDTH + sx].toInt() and 0xFF
             val u = (f[c].toInt() and 0xFF) - 128
             val v = (f[c + ys / 4].toInt() and 0xFF) - 128
-            val r = (l + 1.402f * v).toInt().coerceIn(0, 255)
-            val g = (l - 0.344f * u - 0.714f * v).toInt().coerceIn(0, 255)
-            val b = (l + 1.772f * u).toInt().coerceIn(0, 255)
+            val r = (l + (359 * v shr 8)).coerceIn(0, 255)
+            val g = (l - (88 * u + 183 * v shr 8)).coerceIn(0, 255)
+            val b = (l + (454 * u shr 8)).coerceIn(0, 255)
             px[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -444,22 +545,32 @@ object AiLab {
         return bmp
     }
 
-    private fun drawMarks(c: Canvas, m: Marks, w: Int, h: Int, top: Int) {
-        paint.style = Paint.Style.FILL
-        paint.strokeWidth = 2f
-        for (l in m.lines) {
-            c.drawLine(l.x0 * w, top + l.y0 * h, l.x1 * w, top + l.y1 * h, paint)
-            // 手很小时圆点也要小，不然糊成一团
-            val r = (kotlin.math.hypot((l.x1 - l.x0) * w, (l.y1 - l.y0) * h) * .15f).coerceIn(1.5f, 5f)
-            c.drawCircle(l.x0 * w, top + l.y0 * h, r, paint)
-            c.drawCircle(l.x1 * w, top + l.y1 * h, r, paint)
+    /** 返回画到的行范围（上、下） */
+    private fun drawMarks(c: Canvas, marks: List<Mark>, w: Int, h: Int, top: Int, pen: Paint): Pair<Int, Int> {
+        var lo = Float.MAX_VALUE
+        var hi = 0f
+        fun used(a: Float, b: Float) { lo = minOf(lo, a - 8); hi = maxOf(hi, b + 8) }
+        for (m in marks) {
+            pen.style = Paint.Style.FILL
+            pen.strokeWidth = 2f
+            for ((i, j) in m.links) if (m.visible(i) && m.visible(j)) {
+                val x0 = m.x[i] * w; val y0 = top + m.y[i] * h; val x1 = m.x[j] * w; val y1 = top + m.y[j] * h
+                c.drawLine(x0, y0, x1, y1, pen)
+                // 手很小时圆点也要小，不然糊成一团
+                val r = (kotlin.math.hypot(x1 - x0, y1 - y0) * .15f).coerceIn(1.5f, 5f)
+                c.drawCircle(x0, y0, r, pen)
+                c.drawCircle(x1, y1, r, pen)
+                used(minOf(y0, y1), maxOf(y0, y1))
+            }
+            val b = m.box ?: continue
+            pen.strokeWidth = 3f
+            pen.style = Paint.Style.STROKE
+            c.drawRect(b.left * w, top + b.top * h, b.right * w, top + b.bottom * h, pen)
+            pen.style = Paint.Style.FILL
+            val y = (top + b.top * h - 6).coerceAtLeast(24f)
+            c.drawText(m.label, b.left * w, y, pen)
+            used(minOf(y - 26, top + b.top * h), maxOf(y + 8, top + b.bottom * h))
         }
-        paint.strokeWidth = 3f
-        for ((r, s) in m.boxes) {
-            paint.style = Paint.Style.STROKE
-            c.drawRect(r.left * w, top + r.top * h, r.right * w, top + r.bottom * h, paint)
-            paint.style = Paint.Style.FILL
-            c.drawText(s, r.left * w, (top + r.top * h - 6).coerceAtLeast(24f), paint)
-        }
+        return lo.coerceIn(0f, c.height.toFloat()).toInt() to hi.coerceIn(0f, c.height.toFloat()).toInt()
     }
 }

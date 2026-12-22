@@ -8,14 +8,16 @@ import kotlin.math.floor
  * 与 tools/posenet_convert.py 的 decode() 相同（算法同 tfjs-models 的 decodeMultiplePoses）。
  */
 object PoseDecoder {
-    /** 宽度必须是偶数：奇数时固件缩放摄像头画面会把颜色错位 */
-    const val W = 352
-    const val H = 192
+    /**
+     * 同一套权重可以用不同的输入大小，都是 16 的倍数（宽度是奇数时，固件缩放摄像头画面会把颜色错位）。
+     * [FAST] 约 130 ms 一帧，[FAR] 约 200 ms 但能认出更小的人
+     */
+    class Input(val w: Int, val h: Int) { internal val cells = w / STRIDE * (h / STRIDE) }
+    val FAST = Input(256, 144)
+    val FAR = Input(352, 192)
     private const val STRIDE = 16
-    private const val GW = W / STRIDE
-    private const val GH = H / STRIDE
-    const val PARTS = 17
-    const val SIZE = GW * GH * (17 + 34 + 32 + 32)
+    private const val CHANNELS = 17 + 34 + 32 + 32
+    fun size(i: Input) = i.cells * CHANNELS
 
     /** 从鼻子出发的树，顺序和模型的位移通道一致 */
     private val EDGES = arrayOf(
@@ -31,28 +33,38 @@ object PoseDecoder {
     /** 关节坐标 0–1；[s] 是每个关节的置信度，[score] 是整个人的平均分 */
     class Pose(val x: FloatArray, val y: FloatArray, val s: FloatArray, val score: Float)
 
+    /**
+     * 去掉不可信的，免得多出“假人”（实测耳机之类的东西能到 0.35，真人半身照在 0.43 以上）：
+     * 新出现的要 ≥ 0.4；上一帧 [last] 里附近就有的，≥ 0.25 就留着
+     */
+    fun people(all: List<Pose>, last: List<Pose>): List<Pose> = all.filter { p ->
+        p.score >= .4f || (p.score >= .25f && last.any { kotlin.math.hypot(it.x.average() - p.x.average(), it.y.average() - p.y.average()) < .15 })
+    }
+
     /** 长度不对时返回 null */
-    fun decode(v: FloatArray, least: Float = 0.5f, people: Int = 5, near: Float = 20f): List<Pose>? {
-        if (v.size != SIZE) return null
-        val n = GW * GH
+    fun decode(v: FloatArray, input: Input, least: Float = 0.5f, people: Int = 5, near: Float = 20f): List<Pose>? {
+        if (v.size != size(input)) return null
+        val gw = input.w / STRIDE
+        val gh = input.h / STRIDE
+        val n = gw * gh
         val off = 17 * n
         val fwd = off + 34 * n
         val bwd = fwd + 32 * n
         fun heat(c: Int, k: Int) = 1 / (1 + exp(-v[c * 17 + k]))
-        fun cell(y: Float, x: Float) = floor(y / STRIDE + .5f).toInt().coerceIn(0, GH - 1) * GW +
-            floor(x / STRIDE + .5f).toInt().coerceIn(0, GW - 1)
-        fun atY(c: Int, k: Int) = (c / GW * STRIDE) + v[off + c * 34 + k]
-        fun atX(c: Int, k: Int) = (c % GW * STRIDE) + v[off + c * 34 + 17 + k]
+        fun cell(y: Float, x: Float) = floor(y / STRIDE + .5f).toInt().coerceIn(0, gh - 1) * gw +
+            floor(x / STRIDE + .5f).toInt().coerceIn(0, gw - 1)
+        fun atY(c: Int, k: Int) = (c / gw * STRIDE) + v[off + c * 34 + k]
+        fun atX(c: Int, k: Int) = (c % gw * STRIDE) + v[off + c * 34 + 17 + k]
 
         // 起点：3×3 范围内最高的热力图点
         val seeds = ArrayList<Triple<Float, Int, Int>>()
         for (c in 0 until n) for (k in 0 until 17) {
             val s = v[c * 17 + k]
             if (heat(c, k) < least) continue
-            val cy = c / GW; val cx = c % GW
+            val cy = c / gw; val cx = c % gw
             var top = true
-            for (y in maxOf(cy - 1, 0)..minOf(cy + 1, GH - 1)) for (x in maxOf(cx - 1, 0)..minOf(cx + 1, GW - 1)) {
-                if (v[(y * GW + x) * 17 + k] > s) top = false
+            for (y in maxOf(cy - 1, 0)..minOf(cy + 1, gh - 1)) for (x in maxOf(cx - 1, 0)..minOf(cx + 1, gw - 1)) {
+                if (v[(y * gw + x) * 17 + k] > s) top = false
             }
             if (top) seeds += Triple(heat(c, k), c, k)
         }
@@ -86,7 +98,7 @@ object PoseDecoder {
             found += Pose(px, py, ps, sum / 17)
         }
         return found.map { p ->
-            Pose(FloatArray(17) { p.x[it] / W }, FloatArray(17) { p.y[it] / H }, p.s, p.score)
+            Pose(FloatArray(17) { p.x[it] / input.w }, FloatArray(17) { p.y[it] / input.h }, p.s, p.score)
         }
     }
 }

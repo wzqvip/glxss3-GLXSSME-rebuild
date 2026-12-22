@@ -234,8 +234,8 @@ class G26Ai private constructor(
             return G26Ai(c, itf, o, i, (0 until dev.interfaceCount).map(dev::getInterface).filter { it.id <= 1 })
         }
 
-        /** Laffe 文件（u16 JSON 长度 + JSON + 模型）→ 上传数据；[src] / [preprocess] 不为空时覆盖配置 */
-        fun loadBody(file: ByteArray, src: Int? = null, preprocess: Int? = null, keepFrame: Boolean = false): ByteArray {
+        /** Laffe 文件（u16 JSON 长度 + JSON + 模型）→ 上传数据；[src] / [preprocess] / [size]（模型输入宽高）不为空时覆盖配置 */
+        fun loadBody(file: ByteArray, src: Int? = null, preprocess: Int? = null, keepFrame: Boolean = false, size: Pair<Int, Int>? = null): ByteArray {
             val n = (file[0].toInt() and 0xFF) or ((file[1].toInt() and 0xFF) shl 8)
             val j = JSONObject(String(file, 2, n, Charsets.UTF_8))
             val net = j.getJSONObject("netConfigData")
@@ -247,7 +247,7 @@ class G26Ai private constructor(
                 src ?: net.getInt("frame_src"), preprocess ?: net.getInt("preprocess"),
                 net.getInt("shave_count"), net.getInt("cache_memory_size"), net.getInt("scratch_memory_size"),
                 intArrayOf(i.getInt("width"), i.getInt("height"), i.getInt("format")),
-                intArrayOf(o.getInt("width"), o.getInt("height"), o.getInt("format")),
+                intArrayOf(size?.first ?: o.getInt("width"), size?.second ?: o.getInt("height"), o.getInt("format")),
                 floatArrayOf(
                     mean.getDouble("alpaR").toFloat(), mean.getDouble("alpaG").toFloat(),
                     mean.getDouble("alpaB").toFloat(), pre.getDouble("stdValue").toFloat()
@@ -270,16 +270,16 @@ class G26Ai private constructor(
             return b.array()
         }
 
-        /** 640×400 ARGB → I420（全范围）。完全透明的像素变成屏幕的透明色 */
-        fun screenYuv(px: IntArray, out: ByteArray) {
+        /** 640×400 ARGB → I420（全范围），只转换 [from] 到 [to] 行（偶数）。完全透明的像素变成屏幕的透明色 */
+        fun screenYuv(px: IntArray, out: ByteArray, from: Int = 0, to: Int = SCREEN_H) {
             val n = SCREEN_W * SCREEN_H
-            for (i in 0 until n) {
+            for (i in from * SCREEN_W until to * SCREEN_W) {
                 val c = px[i]
                 out[i] = if (c ushr 24 == 0) 1 else
                     ((77 * (c shr 16 and 255) + 150 * (c shr 8 and 255) + 29 * (c and 255)) shr 8).coerceAtLeast(3).toByte()
             }
-            var o = n
-            for (y in 0 until SCREEN_H step 2) for (x in 0 until SCREEN_W step 2) {
+            var o = n + from / 2 * (SCREEN_W / 2)
+            for (y in from until to step 2) for (x in 0 until SCREEN_W step 2) {
                 var r = 0; var g = 0; var b = 0; var k = 0
                 for (j in 0..1) for (i in 0..1) {
                     val c = px[(y + j) * SCREEN_W + x + i]
