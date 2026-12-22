@@ -37,7 +37,7 @@ class Prefs private constructor(ctx: Context) {
         private const val KEY_UVC_PHOTO_W = "uvc_photo_w"
         private const val KEY_AUTO_BRIGHT = "auto_brightness"
         private const val KEY_HID = "hid_enabled"
-        private const val KEY_HID_MODE = "hid_mode"
+        private const val KEY_HID_MODE = "hid_read"
         private const val KEY_HID_CLICK = "hid_click_action"
         private const val KEY_HID_LONG = "hid_long_action"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
@@ -194,10 +194,20 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getBoolean(KEY_HID, false)
         set(v) { sp.edit().putBoolean(KEY_HID, v).apply() }
 
-    /** HID 读法：poll（0xA1/0x16，默认）/ interrupt（0x83 备选） */
+    /** HID 读法：interrupt（0x83，默认）/ poll（0xA1/0x16 备选） */
     var hidMode: String
-        get() = sp.getString(KEY_HID_MODE, "poll") ?: "poll"
+        get() = sp.getString(KEY_HID_MODE, null) ?: "interrupt"
         set(v) { sp.edit().putString(KEY_HID_MODE, v).apply() }
+
+    /** 罗盘校准（偏移 xyz + 缩放 xyz），见 usb.Compass */
+    var compassCal: String?
+        get() = sp.getString("compass_cal", null)
+        set(v) { sp.edit().putString("compass_cal", v).apply() }
+
+    /** 录像收声，见 record.MicPick */
+    var micPick: String
+        get() = sp.getString("mic_pick", null) ?: "mix"
+        set(v) { sp.edit().putString("mic_pick", v).apply() }
 
     /** 单击绑定（默认拍照：UVC snapshot） */
     var hidClickAction: String

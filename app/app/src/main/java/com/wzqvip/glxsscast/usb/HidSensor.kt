@@ -24,13 +24,11 @@ import java.util.Locale
  * 24  f32  temperature（°C）
  * ```
  *
- * 读取方式：每 300 ms 发一次 `0xA1/0x16`（原厂 `libhid.so` 的节奏），**不需要**读 0x83
- * 中断端点；0x83 作为 [Mode.INTERRUPT] 备选保留。轮询走 [UsbGate]，不会插进 1 MB
- * LCD 帧中间（超时 800 ms，接口被抢/HID 未 claim 时最多拖慢一帧，不会 5 s 卡死）。
+ * 读取方式：默认读中断端点 0x83（实测 16 ms 一包，内容和 `0x16` 相同），快按也不会漏。
+ * 端点没数据时退回 [Mode.POLL]：每 300 ms 发一次 `0xA1/0x16`（原厂 `libhid.so` 的节奏），
+ * 走 [UsbGate]，不会插进 1 MB LCD 帧中间。
  *
- * 按键判定（原厂 KeyEventClient 语义）：
- * - 单击 = 按下之后的**第一个松开包**；
- * - 长按 = 连续**第 4 个按下包**（repeat==3，约 0.9–1.2 s）。
+ * 按键判定见 [ButtonTracker]。
  */
 class HidSensor(private val link: UsbLink) {
 
@@ -78,7 +76,7 @@ class HidSensor(private val link: UsbLink) {
         const val KEY_GLXSS_BUTTON = 0x71
         private const val POLL_INTERVAL_MS = 300L
         private const val CTRL_TIMEOUT_MS = 800
-        private const val LONG_REPEAT = 3
+        private const val NOTIFY_INTERVAL_MS = 100L
 
         /** FSR 档位表，索引 0..3 与固件 `0x06` 的 acc_fsr / gyro_fsr 一致 */
         val ACC_FSR_G = intArrayOf(2, 4, 8, 16)
@@ -128,7 +126,7 @@ class HidSensor(private val link: UsbLink) {
     }
 
     @Volatile var running = false; private set
-    @Volatile var mode: Mode = Mode.POLL; private set
+    @Volatile var mode: Mode = Mode.INTERRUPT; private set
     @Volatile var report: Report? = null; private set
     @Volatile var pollCount = 0L; private set
     @Volatile var failCount = 0L; private set
@@ -146,9 +144,7 @@ class HidSensor(private val link: UsbLink) {
     @Volatile var onEvent: ((Event) -> Unit)? = null
 
     @Volatile private var thread: Thread? = null
-    private var prevStatus = -1
-    private var repeat = 0
-    private var longFired = false
+    private val button = ButtonTracker()
 
     fun start(want: Mode = mode): Boolean {
         // 只有线程真的活着才算「已在运行」：轮询线程会在 USB 连接关闭后自行退出，
@@ -178,9 +174,7 @@ class HidSensor(private val link: UsbLink) {
             mode = want
         }
         running = true
-        prevStatus = -1
-        repeat = 0
-        longFired = false
+        button.reset()
         pollCount = 0
         failCount = 0
         lastError = ""
@@ -309,61 +303,56 @@ class HidSensor(private val link: UsbLink) {
         Oplog.log("HID", "poll loop exit")
     }
 
-    // ---------------- 备选：中断端点 0x83 ----------------
+    // ---------------- 中断端点 0x83 ----------------
 
     private fun interruptLoop() {
-        val ep = try {
-            link.hidInterruptEndpoint()
-        } catch (t: Throwable) {
-            null
-        }
-        if (ep == null) {
-            lastError = "没有 HID 中断端点"
-            Oplog.log("HID", lastError)
-            return
-        }
+        val ep = link.hidInterruptEndpoint()
         val buf = ByteArray(64)
-        Oplog.logf("HID", "interrupt read ep=0x%02x", ep.address)
+        var silent = 0
+        var lastNotify = 0L
+        Oplog.logf("HID", "interrupt read ep=0x%02x", ep?.address ?: 0)
         while (isCurrent()) {
             try {
-                val n = try {
-                    link.readInterrupt(ep, buf, 500)
-                } catch (t: Throwable) {
-                    -1
+                if (link.connection == null) {
+                    lastError = "USB 连接已关闭"
+                    break
                 }
-                if (n >= 28) {
-                    pollCount++
-                    val r = try {
-                        parse(buf)
-                    } catch (t: Throwable) {
-                        null
-                    }
-                    if (r != null) {
-                        report = r
-                        handleButton(r)
-                        try {
-                            onReport?.invoke(r)
-                        } catch (ignored: Throwable) {
-                        }
-                    }
-                } else if (n < 0) {
+                val n = if (ep == null) -1 else link.readInterrupt(ep, buf, 300)
+                if (n < 28) {
                     failCount++
-                    try {
-                        Thread.sleep(50)
-                    } catch (ignored: InterruptedException) {
+                    // 正常 16 ms 一包；连续约 1.5 s 没有就退回控制请求
+                    if (++silent >= 5) {
+                        lastError = "中断端点没有数据，改用控制请求"
+                        Oplog.log("HID", lastError)
+                        mode = Mode.POLL
+                        pollLoop()
                         break
                     }
-                } else {
-                    try {
-                        Thread.sleep(50)
-                    } catch (ignored: InterruptedException) {
-                        break
-                    }
+                    link.ensureHid()
+                    Thread.sleep(50)
+                    continue
                 }
+                silent = 0
+                pollCount++
+                val r = parse(buf)
+                report = r
+                handleButton(r)
+                // 按键逐包判，姿态 / 界面 10 Hz 就够
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastNotify >= NOTIFY_INTERVAL_MS) {
+                    lastNotify = now
+                    onReport?.invoke(r)
+                }
+                if (pollCount == 1L || pollCount % 600 == 0L) {
+                    Oplog.logf("HID", "int=%d %s", pollCount, r.sensorLine(accFsr, gyroFsr))
+                }
+            } catch (ignored: InterruptedException) {
+                break
             } catch (t: Throwable) {
+                failCount++
                 Oplog.logf("HID", "interrupt loop 异常 %s: %s", t.javaClass.simpleName, t.message)
                 try {
-                    Thread.sleep(50)
+                    Thread.sleep(300)
                 } catch (ignored: InterruptedException) {
                     break
                 }
@@ -388,33 +377,12 @@ class HidSensor(private val link: UsbLink) {
         return Report(keyStatus, keyCode, lux, compass, acc, gyro, af, caf, temp, b.copyOf(28))
     }
 
-    /**
-     * 原厂状态机：e=上次电平；`e!=status → count=0` 否则 `count++`；
-     * 长按 = count==3（第 4 个按下包）；单击 = 松开且 count==0 且没触发过长按。
-     */
     private fun handleButton(r: Report) {
-        val s = r.keyStatus
-        if (prevStatus == -1) {
-            prevStatus = s
-            repeat = 0
-            return
+        when (button.update(r.keyStatus, SystemClock.elapsedRealtime())) {
+            ButtonTracker.Result.CLICK -> emit(Event.Click(r.keyCode))
+            ButtonTracker.Result.LONG -> emit(Event.LongPress(r.keyCode))
+            ButtonTracker.Result.NONE -> {}
         }
-        repeat = if (s == prevStatus) repeat + 1 else 0
-        val isLong = repeat == LONG_REPEAT
-        val code = r.keyCode
-        when (s) {
-            0 -> {
-                if (!longFired && repeat == 0) emit(Event.Click(code))
-                longFired = false
-            }
-            1 -> {
-                if (isLong && !longFired) {
-                    longFired = true
-                    emit(Event.LongPress(code))
-                }
-            }
-        }
-        prevStatus = s
     }
 
     private fun emit(e: Event) {

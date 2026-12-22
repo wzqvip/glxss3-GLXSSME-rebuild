@@ -168,7 +168,11 @@ class MainActivity : ComponentActivity() {
     private var hidHex by mutableStateOf("")
     private var hidClickAction by mutableStateOf(HidAction.SNAPSHOT)
     private var hidLongAction by mutableStateOf(HidAction.CAST_TOGGLE)
-    private var hidMode by mutableStateOf(HidSensor.Mode.POLL)
+    private var hidMode by mutableStateOf(HidSensor.Mode.INTERRUPT)
+    private val compass = com.wzqvip.glxsscast.usb.Compass()
+    private var compassInfo by mutableStateOf("方位：等待数据")
+    private var compassCollecting by mutableStateOf(false)
+    private var micPick by mutableStateOf(com.wzqvip.glxsscast.record.MicPick.MIX)
 
     // ---- 传感器量程 / 姿态可视化（演示用） ----
     private data class Vec3(val x: Float, val y: Float, val z: Float) {
@@ -574,6 +578,8 @@ class MainActivity : ComponentActivity() {
         hidLongAction = HidAction.from(prefs.hidLongAction)
         if (prefs.dlnaOn) runCatching { com.wzqvip.glxsscast.dlna.DlnaService.start(this) }
             .onFailure { Oplog.logf("DLNA", "自动启动失败 %s", it.message) }
+        compass.load(prefs.compassCal)
+        micPick = com.wzqvip.glxsscast.record.MicPick.from(prefs.micPick)
         hidMode = if (prefs.hidMode == "interrupt") HidSensor.Mode.INTERRUPT else HidSensor.Mode.POLL
         accFsr = prefs.accFsr
         gyroFsr = prefs.gyroFsr
@@ -1958,6 +1964,7 @@ class MainActivity : ComponentActivity() {
                         applySensorReport(r)
                         hidInfo = r.sensorLine(accFsr, gyroFsr)
                         hidHex = r.hex()
+                        updateCompass(r)
                     } catch (t: Throwable) {
                         reportInternalError("hid.onReport", t)
                     }
@@ -1988,7 +1995,7 @@ class MainActivity : ComponentActivity() {
             // 启动即把当前姿态当作水平零点
             zeroPending = true
             zeroSamples.clear()
-            status = "HID 传感器已启动（${s.mode.label}，300ms）"
+            status = "HID 传感器已启动（${s.mode.label}）"
             readImuAttributes()
         } else {
             status = "HID 启动失败: ${s.lastError}"
@@ -2114,6 +2121,37 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Oplog.logf("CAST", "HUD pushPose 异常 %s", t.javaClass.simpleName)
         }
+    }
+
+    private fun updateCompass(r: HidSensor.Report) {
+        if (compass.collecting) {
+            compass.add(r.compass)
+            compassInfo = "校准中：慢慢把眼镜朝各个方向转一圈\n三轴跨度 %s · 样本 %d".format(
+                compass.spans().joinToString(" / "), compass.samples
+            )
+            return
+        }
+        val h = compass.heading(r.compass, r.acc)
+        compassInfo = if (h == null) "方位：没有数据"
+        else "方位：%.0f° %s%s".format(
+            Locale.US, h, com.wzqvip.glxsscast.usb.Compass.name(h), if (compass.valid) "" else "（未校准，不准）"
+        )
+    }
+
+    private fun toggleCompassCal() {
+        if (!compass.collecting) {
+            if (hidSensor?.running != true) {
+                status = "先启动 HID 传感器再校准罗盘"
+                return
+            }
+            compass.start()
+        } else if (compass.finish()) {
+            prefs.compassCal = compass.save()
+            status = "罗盘校准完成"
+        } else {
+            status = "转得不够，没有保存。三个方向都要转到"
+        }
+        compassCollecting = compass.collecting
     }
 
     /** docs 约定：抬头为 +；pitch = atan2(x, hypot(y,z)) */
@@ -2810,6 +2848,8 @@ class MainActivity : ComponentActivity() {
                     usbOpen = usb.isOpen
                     casting = com.wzqvip.glxsscast.cast.CastService.running
                     hidOn = hidSensor?.running == true
+                    // 中断端点没数据时会自动退回控制请求，界面跟着变
+                    if (hidOn) hidSensor?.let { hidMode = it.mode }
                     updateCrashInfo()
                 // 通知栏「画面模式」改了服务侧模式后，回 App 时同步显示
                     val svcMode = com.wzqvip.glxsscast.cast.CastService.fillMode
@@ -2889,7 +2929,7 @@ class MainActivity : ComponentActivity() {
             OutlinedButton(
                 onClick = {
                     when {
-                        rec -> stopRecording()
+                        recorder.isRecording && recorder.source == RecordSource.CAST -> stopRecording()
                         recorder.isRecording -> status = "正在录摄像头，先在「摄像头」页停止"
                         else -> startRecording(RecordSource.CAST)
                     }
@@ -3052,7 +3092,8 @@ class MainActivity : ComponentActivity() {
             ) { Text(if (takingPhoto) "拍照中…" else "拍照") }
             Button(
                 onClick = {
-                    if (recUvc) {
+                    // 现查状态：界面可能还没刷新到「录像中」
+                    if (recorder.isRecording && recorder.source == RecordSource.UVC) {
                         stopRecording()
                     } else if (recorder.isRecording) {
                         status = "正在录投屏画面，先在「投屏」页停止"
@@ -3105,6 +3146,13 @@ class MainActivity : ComponentActivity() {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        com.wzqvip.glxsscast.uvc.ChoiceRow(
+            "录像收声", com.wzqvip.glxsscast.record.MicPick.entries.map { it.label }, micPick.ordinal,
+            enabled = !recorder.isRecording
+        ) {
+            micPick = com.wzqvip.glxsscast.record.MicPick.entries[it]
+            prefs.micPick = micPick.id
+        }
         com.wzqvip.glxsscast.uvc.ChoiceRow(
             "眼镜显示", listOf("关", "取景 HUD", "摄像头画面"), uvcGlasses
         ) { setUvcGlasses(cam, it) }
@@ -3525,6 +3573,16 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                Text(compassInfo, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { toggleCompassCal() }) {
+                    Text(if (compassCollecting) "完成校准" else "校准罗盘")
                 }
             }
             Text(

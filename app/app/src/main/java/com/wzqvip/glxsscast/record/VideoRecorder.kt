@@ -360,7 +360,9 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
             m = Mux(outFile.absolutePath, orientation, wantAudio)
             mux = m
             if (wantAudio) {
-                val a = AudioCapture(ctx, m) { nowUs() }
+                val a = AudioCapture(
+                    ctx, m, MicPick.from(com.wzqvip.glxsscast.settings.Prefs.get(ctx).micPick)
+                ) { nowUs() }
                 if (a.start()) {
                     audio = a
                     audioNote = a.info

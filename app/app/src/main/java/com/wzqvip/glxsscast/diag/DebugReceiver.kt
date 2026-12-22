@@ -52,6 +52,9 @@ class DebugReceiver : BroadcastReceiver() {
                 "dlna_dump" -> com.wzqvip.glxsscast.dlna.DlnaService.dump(java.io.File(app.getExternalFilesDir(null), "dlna.png"))
                 "dlna_toggle" -> com.wzqvip.glxsscast.dlna.DlnaService.togglePlay()
                 "stats" -> ExpHarness.writeStats(app)
+                "identity" -> bg("ExpId") { GlassProbe.identity(app).lines().forEach { Log.i(TAG, "ID $it") } }
+                "hid_rate" -> bg("ExpHidRate") { Log.i(TAG, "RATE " + GlassProbe.interruptRate(app, 3000)) }
+                "mic_stereo" -> bg("ExpMic") { Log.i(TAG, "MIC " + GlassProbe.stereoMic(app, 3000)) }
                 "sensors" -> bg("ExpSensors") { Log.i(TAG, ExpHarness.enableSensors(app)) }
                 "xu_on" -> bg("ExpXu") { Log.i(TAG, ExpHarness.xuSwitch(app, true)) }
                 "xu_off" -> bg("ExpXu") { Log.i(TAG, ExpHarness.xuSwitch(app, false)) }
