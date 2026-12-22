@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 摄像头画面 → 眼镜 LCD。
+ * 摄像头画面 → 手机 → 眼镜 LCD。只在 180° 软件翻转时用；平时走 [CameraHudOut] 的眼镜内直显。
  *
  * [CameraGl] 把每帧画到 640×400 pbuffer 并 `glReadPixels` 成 RGBA，回调 [onRgba]；
  * 这里拷进「16 B 头 + 1 MB 净荷」的 USB 帧，交给自己的发送线程 `bulkTransfer`。
@@ -77,10 +77,6 @@ class CameraLcdOut(private val usb: UsbLink) : CameraGl.RgbaSink {
         } catch (_: InterruptedException) {
         }
         sender = null
-        // 投屏没在用屏的话，切回待机显示模式
-        if (!CastService.running) {
-            usb.connection?.let { LcdControl.setDisplayMode(it, 1) }
-        }
         Oplog.logf("UVCLCD", "stop sent=%d skipped=%d", framesSent, framesSkipped)
     }
 

@@ -1426,11 +1426,12 @@ class MainActivity : ComponentActivity() {
     // ==================================================================
 
     /**
-     * 眼镜显示：[GLASSES_HUD] = 原厂那样只显示参数和计时；[GLASSES_CAMERA] = 摄像头画面
-     * （占 USB 带宽，720p 会掉帧）；[GLASSES_OFF] = 切回待机。前两者都会停掉手机投屏。
+     * 眼镜显示：[GLASSES_HUD] = 摄像头画面 + 参数和计时；[GLASSES_CAMERA] = 只有摄像头画面；
+     * [GLASSES_OFF] = 黑屏。前两者都会停掉手机投屏，画面由眼镜固件直接上屏，不经过手机。
+     * 180° 软件翻转时固件那层翻不了：摄像头画面改走手机中转，HUD 只剩信息。
      */
-    private fun setUvcGlasses(cam: UvcCamera?, mode: Int) {
-        if (mode == uvcGlasses) return
+    private fun setUvcGlasses(cam: UvcCamera?, mode: Int, force: Boolean = false) {
+        if (mode == uvcGlasses && !force) return
         cam?.gl?.setLcdSink(null)
         uvcLcdOut?.stop()
         uvcLcdOut = null
@@ -1438,6 +1439,7 @@ class MainActivity : ComponentActivity() {
         uvcHudOut = null
         uvcGlasses = GLASSES_OFF
         if (mode == GLASSES_OFF) {
+            blankGlasses()
             status = "眼镜显示已关"
             return
         }
@@ -1446,14 +1448,14 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (com.wzqvip.glxsscast.cast.CastService.running) stopCastService()
-        if (mode == GLASSES_HUD) {
-            val out = com.wzqvip.glxsscast.uvc.CameraHudOut(usb) { hudState() }
+        val direct = !flip180
+        if (mode == GLASSES_HUD || direct) {
+            val out = com.wzqvip.glxsscast.uvc.CameraHudOut(usb, mode == GLASSES_HUD, direct) { hudState() }
             if (!out.start()) {
-                status = "取景 HUD 启动失败：${out.lastError}"
+                status = "眼镜显示启动失败：${out.lastError}"
                 return
             }
             uvcHudOut = out
-            status = "眼镜显示：取景 HUD"
         } else {
             val gl = cam?.gl
             if (gl == null) {
@@ -1467,9 +1469,29 @@ class MainActivity : ComponentActivity() {
             }
             uvcLcdOut = out
             gl.setLcdSink(out)
-            status = "眼镜显示：摄像头画面"
         }
+        status = if (mode == GLASSES_HUD) "眼镜显示：取景 HUD" else "眼镜显示：摄像头画面"
         uvcGlasses = mode
+    }
+
+    /** 眼镜显示关：发一帧黑并切到模式 2。留在模式 1 的话固件会自己把摄像头画面送上屏 */
+    private fun blankGlasses() {
+        val c = usb.connection ?: return
+        if (com.wzqvip.glxsscast.cast.CastService.running) return
+        usb.sendFrame(LcdProtocol.frame(LcdProtocol.solid(0, 0, 0)))
+        LcdControl.setDisplayMode(c, 2)
+    }
+
+    /** 开摄像头 / 换档的 vendor 前置命令会把显示模式切成 1，按当前用途改回来（IO 线程） */
+    private fun restoreDisplayMode() {
+        val c = usb.connection ?: return
+        val casting = com.wzqvip.glxsscast.cast.CastService.running
+        if (!casting && uvcGlasses == GLASSES_OFF) {
+            blankGlasses()
+        } else {
+            val mode = if (casting || flip180) 2 else 1
+            Oplog.logf("UVC", "眼镜有输出，显示模式 %d -> %b", mode, LcdControl.setDisplayMode(c, mode))
+        }
     }
 
     /** HUD 线程调用 */
@@ -1596,6 +1618,7 @@ class MainActivity : ComponentActivity() {
         flip180 = on
         com.wzqvip.glxsscast.cast.CastService.flip180 = on
         prefs.flip180 = on
+        if (uvcGlasses != GLASSES_OFF) setUvcGlasses(activeUvc, uvcGlasses, force = true)
         status = if (on) {
             "画面已翻转 180°（软件，投屏/测试图实时生效）"
         } else {
@@ -2855,11 +2878,7 @@ class MainActivity : ComponentActivity() {
                         DisposableEffect(cam) {
                             activeUvc = cam
                             com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = cam
-                            cam.onDisplayModeReset = {
-                                if (uvcGlasses != GLASSES_OFF) usb.connection?.let {
-                                    Oplog.logf("UVC", "眼镜有输出，切回显示模式 2 -> %b", LcdControl.setDisplayMode(it, 2))
-                                }
-                            }
+                            cam.onDisplayModeReset = { restoreDisplayMode() }
                             onDispose {
                                 if (com.wzqvip.glxsscast.diag.ExpHarness.uiCamera === cam) {
                                     com.wzqvip.glxsscast.diag.ExpHarness.uiCamera = null
@@ -2977,9 +2996,9 @@ class MainActivity : ComponentActivity() {
                             com.wzqvip.glxsscast.uvc.ChoiceRow(
                                 "眼镜显示", listOf("关", "取景 HUD", "摄像头画面"), uvcGlasses
                             ) { setUvcGlasses(cam, it) }
-                            if (uvcGlasses == GLASSES_CAMERA) {
+                            if (flip180 && uvcGlasses != GLASSES_OFF) {
                                 Text(
-                                    "投摄像头画面会占 USB 带宽，720p 录像约 23 fps；要满帧录像请用取景 HUD。",
+                                    "已开 180° 翻转：眼镜内直显翻不了，摄像头画面改由手机中转（会慢一些），取景 HUD 只有信息。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
