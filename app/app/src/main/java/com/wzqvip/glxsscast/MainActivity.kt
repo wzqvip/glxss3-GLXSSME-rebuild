@@ -2132,7 +2132,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         val h = compass.heading(r.compass, r.acc)
-        compassInfo = if (h == null) "方位：没有数据"
+        compassInfo = if (r.compass.all { it == 0 }) "方位：罗盘没有数据，可以拔插眼镜再试"
+        else if (h == null) "方位：朝向太陡，算不出"
         else "方位：%.0f° %s%s".format(
             Locale.US, h, com.wzqvip.glxsscast.usb.Compass.name(h), if (compass.valid) "" else "（未校准，不准）"
         )
