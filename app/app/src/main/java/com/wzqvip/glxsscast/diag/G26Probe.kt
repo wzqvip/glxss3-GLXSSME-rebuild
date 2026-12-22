@@ -79,6 +79,39 @@ object G26Probe {
         }
     }
 
+    /** 屏幕测试：开屏 → 叠加测试图 [sec] 秒 → 关屏。[camera] 决定底下是否有摄像头画面 */
+    fun screen(ctx: Context, overlay: Boolean, camera: Boolean, sec: Int, log: (String) -> Unit) {
+        val ai = com.wzqvip.glxsscast.ai.G26Ai.open(ctx) ?: return log("打不开 G26（或等待授权）")
+        fun st() = ai.screenState()?.joinToString("") { "%02x".format(it) } ?: "超时"
+        ai.use {
+            log("屏幕状态 ${st()}")
+            log("开屏 ok=${ai.screen(true, overlay)}")
+            Thread.sleep(500)
+            if (!camera) log("关闭直显 ok=${ai.screenCamera(false)}")
+            log("屏幕状态 ${st()}")
+            val px = IntArray(640 * 400)
+            val yuv = ByteArray(com.wzqvip.glxsscast.ai.G26Ai.SCREEN_BYTES)
+            val end = System.currentTimeMillis() + sec * 1000L
+            val t = System.nanoTime()
+            var n = 0
+            var bad = 0
+            while (System.currentTimeMillis() < end) {
+                px.fill(0)
+                val c = intArrayOf(-0x10000, -0xff0100, -0xffff01, -1)
+                for (y in 0 until 400) for (x in 0 until 640) {
+                    if (x < 6 || x >= 634 || y < 6 || y >= 394) px[y * 640 + x] = -0xff0100
+                    if (y in 180 until 220 && (x + 640 - n * 8 % 640) % 640 < 160) px[y * 640 + x] = c[(x + 640 - n * 8 % 640) % 640 / 40]
+                }
+                com.wzqvip.glxsscast.ai.G26Ai.screenYuv(px, yuv)
+                if (!ai.screenFrame(yuv)) bad++
+                n++
+            }
+            log("$n 帧，失败 $bad，每帧 ${(System.nanoTime() - t) / 1000000 / n.coerceAtLeast(1)} ms")
+            log("屏幕状态 ${st()}")
+            log("关屏 ok=${ai.screen(false)}，状态 ${st()}")
+        }
+    }
+
     internal fun packet(cmd: Int, data: ByteArray): ByteArray {
         val crc = crc16(data, maxOf(0, data.size - 1024))
         return ByteBuffer.allocate(12 + data.size).order(ByteOrder.LITTLE_ENDIAN)

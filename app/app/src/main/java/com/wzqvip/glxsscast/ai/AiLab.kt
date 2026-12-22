@@ -37,6 +37,10 @@ object AiLab {
     const val MODE_QR = 0
     const val MODE_DIGIT = 1
     const val MODE_OBJECT = 2
+    /** 摄像头画面（固件直显）+ 框 / 只有框 / 关屏 */
+    const val SCREEN_CAMERA = 0
+    const val SCREEN_BOXES = 1
+    const val SCREEN_OFF = 2
 
     var status by mutableStateOf("")
         private set
@@ -47,6 +51,8 @@ object AiLab {
     var aiOn by mutableStateOf(false)
         private set
     var mode by mutableStateOf(MODE_QR)
+    /** AI 固件下眼镜屏幕显示什么 */
+    var screen by mutableStateOf(SCREEN_CAMERA)
     var info by mutableStateOf("")
         private set
     var preview by mutableStateOf<Bitmap?>(null, androidx.compose.runtime.neverEqualPolicy())
@@ -206,6 +212,44 @@ object AiLab {
         synchronized(lock) { if (seq == 0) lock.wait(5000) }
         if (seq == 0) { say("摄像头没有画面"); return }
         val frame = ByteArray(G26Ai.FRAME_BYTES)
+        val glass = Glass(ai)
+        try { loop(app, ai, lock, latest, frame, glass) } finally { glass.off() }
+    }
+
+    /** 眼镜屏幕：只在设置或内容变化时才发命令 */
+    private class Glass(private val ai: G26Ai) {
+        private var shown = SCREEN_OFF
+        private var last: List<Pair<RectF, String>>? = null
+        private val bmp = Bitmap.createBitmap(G26Ai.SCREEN_W, G26Ai.SCREEN_H, Bitmap.Config.ARGB_8888)
+        private val px = IntArray(G26Ai.SCREEN_W * G26Ai.SCREEN_H)
+        private val yuv = ByteArray(G26Ai.SCREEN_BYTES)
+
+        fun update(want: Int, boxes: List<Pair<RectF, String>>) {
+            if (want != shown) {
+                val ok = if (want == SCREEN_OFF) ai.screen(false) else {
+                    (shown != SCREEN_OFF || ai.screen(true)) && ai.screenCamera(want == SCREEN_CAMERA)
+                }
+                Oplog.logf("AI", "眼镜屏幕 %d -> %d %s", shown, want, if (ok) "成功" else "失败")
+                shown = want
+                last = null
+            }
+            if (want == SCREEN_OFF || boxes == last) return
+            last = boxes
+            bmp.eraseColor(0)
+            // 固件把 16:9 画面缩到 640×360 居中，上下各留 20 行
+            drawBoxes(Canvas(bmp), boxes, G26Ai.SCREEN_W, 360, 20)
+            bmp.getPixels(px, 0, G26Ai.SCREEN_W, 0, 0, G26Ai.SCREEN_W, G26Ai.SCREEN_H)
+            G26Ai.screenYuv(px, yuv)
+            ai.screenFrame(yuv)
+        }
+
+        fun off() {
+            if (shown != SCREEN_OFF) ai.screen(false)
+            shown = SCREEN_OFF
+        }
+    }
+
+    private fun loop(app: Context, ai: G26Ai, lock: Object, latest: ByteArray, frame: ByteArray, glass: Glass) {
         while (!stop) {
             if (mode == MODE_QR && !File(app.filesDir, QR_MODEL).isFile) {
                 post { mode = MODE_OBJECT }
@@ -289,6 +333,7 @@ object AiLab {
                     boxes += RectF(.5f - hx, .5f - hy, .5f + hx, .5f + hy) to if (ok) "$d" else "?"
                     line = (if (ok) "数字 $d" else "不确定") + "，得分 %.2f，来回 $ms ms".format(s[d])
                 }
+                glass.update(screen, boxes)
                 val bmp = draw(frame, boxes)
                 post { preview = bmp; info = line }
             }
@@ -343,13 +388,16 @@ object AiLab {
         }
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         bmp.setPixels(px, 0, w, 0, 0, w, h)
-        val c = Canvas(bmp)
+        drawBoxes(Canvas(bmp), boxes, w, h, 0)
+        return bmp
+    }
+
+    private fun drawBoxes(c: Canvas, boxes: List<Pair<RectF, String>>, w: Int, h: Int, top: Int) {
         for ((r, s) in boxes) {
             paint.style = Paint.Style.STROKE
-            c.drawRect(r.left * w, r.top * h, r.right * w, r.bottom * h, paint)
+            c.drawRect(r.left * w, top + r.top * h, r.right * w, top + r.bottom * h, paint)
             paint.style = Paint.Style.FILL
-            c.drawText(s, r.left * w, (r.top * h - 6).coerceAtLeast(24f), paint)
+            c.drawText(s, r.left * w, (top + r.top * h - 6).coerceAtLeast(24f), paint)
         }
-        return bmp
     }
 }

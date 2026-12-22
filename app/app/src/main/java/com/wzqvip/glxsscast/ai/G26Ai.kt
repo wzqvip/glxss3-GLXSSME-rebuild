@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit
 /**
  * G26 固件的通用推理服务（协议见 docs/npu-research.md §4.2 / §4.3）。
  *
- * 只发 AI 命令 0x0A；写序列号的 0x06 / 0x16 在这里没有入口。
+ * 只发 AI 命令 0x0A 和屏幕命令 0x0E / 0x0F / 0x10 / 0x21；写序列号的 0x06 / 0x16、
+ * 写屏幕校准的 0x18 在这里没有入口。
  */
 class G26Ai private constructor(
     private val conn: UsbDeviceConnection,
@@ -44,13 +45,17 @@ class G26Ai private constructor(
     }, "G26AiRead").apply { isDaemon = true; start() }
 
     /** 发一条 AI 命令；返回发出的字节数，不等于总长即失败 */
-    @Synchronized
     fun send(service: Int, sub: Int, body: ByteArray = ByteArray(0)): Boolean {
         val d = ByteArray(2 + body.size)
         d[0] = service.toByte()
         d[1] = sub.toByte()
         body.copyInto(d, 2)
-        val p = G26Probe.packet(CMD_AI, d)
+        return write(CMD_AI, d)
+    }
+
+    @Synchronized
+    private fun write(cmd: Int, d: ByteArray): Boolean {
+        val p = G26Probe.packet(cmd, d)
         var o = 0
         while (o < p.size && !closed) {
             val n = conn.bulkTransfer(out, p, o, minOf(CHUNK, p.size - o), 2000)
@@ -71,6 +76,49 @@ class G26Ai private constructor(
                 p.data[0] == service.toByte() && p.data[1] == sub.toByte()
             ) return p.data
         }
+    }
+
+    // ---- 屏幕（docs/npu-research.md §4.7） ----
+
+    /** 屏幕状态 12 字节：0 开关，1 自动亮度，2 亮度，3 显示模式 */
+    fun screenState(): ByteArray? = screenCmd(CMD_SCREEN_STATE, ByteArray(15))
+
+    /** 0x0E 和 0x10 都会回一个状态包（命令号都是 0x10） */
+    private fun screenCmd(cmd: Int, d: ByteArray, ms: Long = 1500): ByteArray? {
+        if (!write(cmd, d)) return null
+        val end = System.currentTimeMillis() + ms
+        while (true) {
+            val left = end - System.currentTimeMillis()
+            if (left <= 0) return null
+            val p = packets.poll(left, TimeUnit.MILLISECONDS) ?: return null
+            if (p.cmd == CMD_SCREEN_STATE && p.data.size >= 4) return p.data
+        }
+    }
+
+    /**
+     * 开关屏幕。打开时固件会自动把摄像头画面直接送上屏幕。
+     * [overlay] = 主机画面里 Y=1、U=V=128 的像素透明，露出下面的摄像头画面。
+     */
+    fun screen(on: Boolean, overlay: Boolean = true): Boolean {
+        val d = (screenState() ?: return false).copyOf(15)
+        d[0] = if (on) 1 else 0
+        val r = screenCmd(CMD_SCREEN, d) ?: return false
+        if (r[0] != d[0]) return false
+        if (!on) return true
+        // 开屏过程会把模式重设为 1，所以模式要在开屏之后单独再设
+        d[3] = if (overlay) 1 else 0
+        return screenCmd(CMD_SCREEN, d)?.get(3) == d[3]
+    }
+
+    /** 摄像头画面是否直接显示在屏幕上；关掉时固件会清屏 */
+    fun screenCamera(on: Boolean): Boolean = write(CMD_SCREEN_CAMERA, ByteArray(9).also { it[0] = if (on) 1 else 0 })
+
+    /** 送一帧 640×400 I420 到主机图层 */
+    fun screenFrame(yuv: ByteArray): Boolean {
+        require(yuv.size == SCREEN_BYTES)
+        val b = ByteBuffer.allocate(12 + yuv.size).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(3).putInt(SCREEN_W).putInt(SCREEN_H).put(yuv)
+        return write(CMD_SCREEN_FRAME, b.array())
     }
 
     private var videoThread: Thread? = null
@@ -147,6 +195,13 @@ class G26Ai private constructor(
 
     companion object {
         const val CMD_AI = 0x0A
+        private const val CMD_SCREEN = 0x0E
+        private const val CMD_SCREEN_FRAME = 0x0F
+        private const val CMD_SCREEN_STATE = 0x10
+        private const val CMD_SCREEN_CAMERA = 0x21
+        const val SCREEN_W = 640
+        const val SCREEN_H = 400
+        const val SCREEN_BYTES = SCREEN_W * SCREEN_H * 3 / 2
         const val LOAD = 1
         const val START = 2
         const val STOP = 3
@@ -213,6 +268,30 @@ class G26Ai private constructor(
             for (f in arrayOf(input, output)) b.putShort(f[0].toShort()).putShort(f[1].toShort()).putInt(f[2])
             norm.forEach { b.putFloat(it) }
             return b.array()
+        }
+
+        /** 640×400 ARGB → I420（全范围）。完全透明的像素变成屏幕的透明色 */
+        fun screenYuv(px: IntArray, out: ByteArray) {
+            val n = SCREEN_W * SCREEN_H
+            for (i in 0 until n) {
+                val c = px[i]
+                out[i] = if (c ushr 24 == 0) 1 else
+                    ((77 * (c shr 16 and 255) + 150 * (c shr 8 and 255) + 29 * (c and 255)) shr 8).coerceAtLeast(3).toByte()
+            }
+            var o = n
+            for (y in 0 until SCREEN_H step 2) for (x in 0 until SCREEN_W step 2) {
+                var r = 0; var g = 0; var b = 0; var k = 0
+                for (j in 0..1) for (i in 0..1) {
+                    val c = px[(y + j) * SCREEN_W + x + i]
+                    if (c ushr 24 != 0) { r += c shr 16 and 255; g += c shr 8 and 255; b += c and 255; k++ }
+                }
+                if (k == 0) { out[o] = -128; out[o + n / 4] = -128 } else {
+                    r /= k; g /= k; b /= k
+                    out[o] = (((-43 * r - 85 * g + 128 * b) shr 8) + 128).coerceIn(0, 255).toByte()
+                    out[o + n / 4] = (((128 * r - 107 * g - 21 * b) shr 8) + 128).coerceIn(0, 255).toByte()
+                }
+                o++
+            }
         }
 
         fun tensors(result: ByteArray, from: Int = 2): List<Tensor> {

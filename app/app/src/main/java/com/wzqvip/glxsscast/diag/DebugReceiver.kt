@@ -72,6 +72,12 @@ class DebugReceiver : BroadcastReceiver() {
                         intent.getBooleanExtra("keep", false), intent.getIntExtra("n", 1)
                     ) { Log.i(TAG, "G26 $it") }
                 }
+                // [--ei mode 1（1 叠加 / 0 只有主机画面）] [--ei cam 1] [--ei sec 5]
+                "g26_screen" -> bg("ExpG26") {
+                    G26Probe.screen(
+                        app, intent.getIntExtra("mode", 1) == 1, intent.getIntExtra("cam", 1) == 1, intent.getIntExtra("sec", 5)
+                    ) { Log.i(TAG, "G26 $it") }
+                }
                 "g26_reboot" -> bg("ExpG26") { G26Probe.reboot(app).lines().forEach { Log.i(TAG, "G26 $it") } }
                 "system_reset" -> bg("ExpReset") { Log.i(TAG, ExpHarness.systemReset(app)) }
                 "bright", "mode", "screen", "roll", "autobright", "led", "status" -> {

@@ -50,4 +50,18 @@ class G26AiTest {
         assertEquals("https://a.b/c", AiLab.link(" https://a.b/c "))
         for (s in listOf("javascript:alert(1)", "intent://x", "tel:123", "看 https://a.b")) assertEquals(null, AiLab.link(s))
     }
+
+    @Test
+    fun screenYuvTransparentAndColors() {
+        val n = G26Ai.SCREEN_W * G26Ai.SCREEN_H
+        val px = IntArray(n)
+        val green = 0xFF00FF00.toInt()
+        for (y in 0..1) for (x in 0..1) { px[y * 640 + x] = green; px[y * 640 + x + 2] = 0xFF000000.toInt() }
+        val o = ByteArray(G26Ai.SCREEN_BYTES)
+        G26Ai.screenYuv(px, o)
+        fun u(i: Int) = o[i].toInt() and 0xFF
+        assertEquals(listOf(149, 3, 1), listOf(u(0), u(2), u(4)))
+        assertEquals(listOf(43, 128, 128), listOf(u(n), u(n + 1), u(n + 2)))
+        assertEquals(listOf(21, 128, 128), listOf(u(n * 5 / 4), u(n * 5 / 4 + 1), u(n * 5 / 4 + 2)))
+    }
 }
