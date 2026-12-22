@@ -49,13 +49,13 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         ) { Text(if (AiLab.scanning) "停止扫码" else "扫码") }
         Button(
             onClick = { if (AiLab.aiOn) AiLab.stopAll() else { beforeAi(); AiLab.startAi(ctx) } },
-            enabled = AiLab.aiOn || (usbOpen && !AiLab.scanning && AiLab.missing(ctx).isEmpty()),
+            enabled = AiLab.aiOn || (usbOpen && !AiLab.scanning && AiLab.FW !in AiLab.missing(ctx)),
             modifier = Modifier.weight(1f)
         ) { Text(if (AiLab.aiOn) "退出 AI 固件" else "启动 AI 固件") }
     }
     if (AiLab.status.isNotEmpty()) Text(AiLab.status, style = MaterialTheme.typography.bodyMedium)
     if (AiLab.aiOn) {
-        ChoiceRow("识别", listOf("二维码", "数字"), AiLab.mode) { AiLab.mode = it }
+        ChoiceRow("识别", listOf("二维码", "数字", "物体"), AiLab.mode) { AiLab.mode = it }
         AiLab.preview?.let {
             Image(it.asImageBitmap(), "眼镜摄像头画面", Modifier.fillMaxWidth().aspectRatio(16f / 9f))
         }
@@ -102,7 +102,7 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
             Toast.makeText(ctx, if (ok) "已导入" else "导入失败", Toast.LENGTH_SHORT).show()
             refresh++
         }
-        Text("AI 固件需要自备两个原厂文件（不随 App 分发）：G26 固件和 QRScanner.bin。", style = small)
+        Text("AI 固件要自备原厂文件（不随 App 分发）：G26 固件必需，QRScanner.bin 只用于二维码模式。", style = small)
         for (m in miss) OutlinedButton(
             onClick = { target = m; pick.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()
         ) { Text(if (m == AiLab.FW) "导入 G26 固件（.img）" else "导入 QRScanner.bin") }

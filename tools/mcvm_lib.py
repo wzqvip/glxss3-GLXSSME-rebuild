@@ -60,12 +60,18 @@ def L_conv(w,b,s,p,g=False,dil=1):      # w OIHW
 
 
 def pack(layers):
-    n=len(layers);links=struct.pack('<H',n)+b''.join(struct.pack('<HH',1,k) for k in range(n))+b''.join(struct.pack('<HH',1,k+1) for k in range(n))
+    """每层是 (类型, 参数)，默认接上一层；要分支时写 (类型, 参数, 输入张量号, 输出张量号)。输入图是 0，第 k 层默认输出 k。
+
+    一个张量被 n 层使用时，中间要放一层 128（参数是 n，输出重复 n 次），和原厂模型一致。
+    """
+    n=len(layers);ls=[(l+((k,),(k+1,)))[:4] if len(l)==2 else l for k,l in enumerate(layers)]
+    tab=lambda c:b''.join(struct.pack(f'<{len(l[c])+1}H',len(l[c]),*l[c]) for l in ls)
+    links=struct.pack('<H',n)+tab(2)+tab(3)
     links+=b'\0'*(-(4+len(links))%4);body=b''
-    for k,(op,d) in enumerate(layers):
-        d+=b'\0'*(-(7+len(d))%4);body+=struct.pack('<IHB',7+len(d),k+1,op)+d
+    for k,l in enumerate(ls):
+        op,d=l[:2];d+=b'\0'*(-(7+len(d))%4);body+=struct.pack('<IHB',7+len(d),k+1,op)+d
     return b'mcvm'+struct.pack('<II',0x50004,len(links)+4)+links+body
 RELU=(6,bytes.fromhex('0001000000'))
-def laffe(m,w,h):
-    j=json.dumps({"serviceType":1,"netConfigData":{"frame_src":1,"preprocess":2,"shave_count":2,"cache_memory_size":5,"scratch_memory_size":60,"keepCameraFrame":False,"threshold":.5},"preprocessPara":{"inputFormatData":{"width":1280,"height":720,"format":1},"outputFormatData":{"width":w,"height":h,"format":4},"rgbMean":{"alpaR":127.5,"alpaG":127.5,"alpaB":127.5},"stdValue":127.5}}).encode()
+def laffe(m,w,h,shaves=2):
+    j=json.dumps({"serviceType":1,"netConfigData":{"frame_src":1,"preprocess":2,"shave_count":shaves,"cache_memory_size":5,"scratch_memory_size":60,"keepCameraFrame":False,"threshold":.5},"preprocessPara":{"inputFormatData":{"width":1280,"height":720,"format":1},"outputFormatData":{"width":w,"height":h,"format":4},"rgbMean":{"alpaR":127.5,"alpaG":127.5,"alpaB":127.5},"stdValue":127.5}}).encode()
     return struct.pack('<H',len(j))+j+m

@@ -28,12 +28,15 @@ object AiLab {
     const val FW = "g26.img"
     const val QR_MODEL = "qr.bin"
     private const val DIGIT_MODEL = "digits.mcvm.bin"
+    /** chuanqi305/MobileNet-SSD，由 tools/ssd_convert.py 转换 */
+    private const val OBJECT_MODEL = "mobilenet_ssd.mcvm.bin"
     private const val SERVICE = 1
     /** 数字识别取画面中央这么大一块 */
     private const val CROP = 200
     private const val DIGIT_SIZE = 48
     const val MODE_QR = 0
     const val MODE_DIGIT = 1
+    const val MODE_OBJECT = 2
 
     var status by mutableStateOf("")
         private set
@@ -204,8 +207,15 @@ object AiLab {
         if (seq == 0) { say("摄像头没有画面"); return }
         val frame = ByteArray(G26Ai.FRAME_BYTES)
         while (!stop) {
+            if (mode == MODE_QR && !File(app.filesDir, QR_MODEL).isFile) {
+                post { mode = MODE_OBJECT }
+                Thread.sleep(200)
+                continue
+            }
             val m = mode
-            val body = if (m == MODE_QR) {
+            val body = if (m == MODE_OBJECT) {
+                G26Ai.loadBody(app.assets.open(OBJECT_MODEL).use { it.readBytes() }, G26Ai.SRC_CAMERA, 1)
+            } else if (m == MODE_QR) {
                 G26Ai.loadBody(File(app.filesDir, QR_MODEL).readBytes(), G26Ai.SRC_CAMERA, 1, keepFrame = true)
             } else {
                 G26Ai.loadBody(app.assets.open(DIGIT_MODEL).use { it.readBytes() }, G26Ai.SRC_HOST, 2)
@@ -217,7 +227,13 @@ object AiLab {
                     return
                 }
             }
-            say(if (m == MODE_QR) "眼镜正在找二维码" else "把一个数字放进画面中央的方框")
+            say(when (m) {
+                MODE_QR -> "眼镜正在找二维码"
+                MODE_OBJECT -> "眼镜正在识别物体：人、猫狗、车、瓶子、椅子等 20 类"
+                else -> "把一个数字放进画面中央的方框"
+            })
+            var names = ""
+            var shown = emptyList<SsdDecoder.Hit>()
             var fails = 0
             var last = -1
             var same = 0
@@ -252,6 +268,16 @@ object AiLab {
                         QrDecoder.decode(frame, G26Ai.WIDTH, x0, y0, x1 - x0, y1 - y0)?.let { found(it) }
                     }
                     line = "每帧 $ms ms，找到 ${det.size} 个"
+                } else if (m == MODE_OBJECT) {
+                    val v = G26Ai.tensors(r).firstOrNull()?.data ?: continue
+                    val all = SsdDecoder.decode(v, 0.35f) ?: run { say("模型输出的长度不对"); return }
+                    val hits = SsdDecoder.steady(shown, all)
+                    shown = hits
+                    synchronized(lock) { System.arraycopy(latest, 0, frame, 0, frame.size) }
+                    for (h in hits) boxes += RectF(h.l, h.t, h.r, h.b) to "${h.name} ${(h.score * 100).toInt()}%"
+                    val now = hits.map { it.name }.sorted().joinToString("、")
+                    if (now != names) { names = now; Oplog.log("AI", "物体：" + now.ifEmpty { "无" }) }
+                    line = "每帧 $ms ms，" + if (hits.isEmpty()) "没有认出物体" else hits.joinToString("、") { "${it.name} ${(it.score * 100).toInt()}%" }
                 } else {
                     val s = G26Ai.tensors(r).firstOrNull()?.data ?: continue
                     val (d, ok) = digit(s)
