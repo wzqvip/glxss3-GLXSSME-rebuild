@@ -819,9 +819,9 @@ class UvcCamera(private val ctx: Context) {
                 }
             }
         } finally {
+            val back = switchTo(prev, 1, 3000)
             stillLatch = null
-            val back = restartStream(prev)
-            if (back && fov != 0) setFov(fov)
+            if (back) backToVideoExposure(fov)
             Oplog.logf(
                 "UVC", "still %dx%d -> %b frame=%dms total=%dms restore=%b fov=%d",
                 opt.width, opt.height, bmp != null, tFrame, SystemClock.elapsedRealtime() - t0, back, fov
@@ -829,6 +829,19 @@ class UvcCamera(private val ctx: Context) {
             stillBusy.set(false)
         }
         return bmp
+    }
+
+    /**
+     * 拍照后自动曝光会停在拍照状态：暗处拉长曝光，720p 掉到 16.6 fps（光线好时看不出来）。
+     * 出流后用**不同的**帧率重新 commit 一次再切到 [fov]，固件才回到 30 fps 的视频曝光；
+     * 只 commit 同一个帧率没有用（2026-12-21 实测）。
+     */
+    private fun backToVideoExposure(fov: Int) {
+        val (w, h) = currentSize()
+        if (w != 1280 || h != 720) return
+        setFov(if (fov == 0) 1 else 0)
+        safeSleep(500)
+        setFov(fov)
     }
 
     /**

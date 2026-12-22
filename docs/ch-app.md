@@ -108,7 +108,7 @@ UVC 读线程 ─ YV12 原始帧 ─► CameraGl.submit()（拷进 direct buffer
 - GL 起不来（`CameraGl` 初始化失败）时自动退回旧的 CPU 转换路径，预览画在 TextureView 上。
 - 眼镜输出在摄像头 ≥ 720p 时限 15 fps（否则 USB 带宽不够，摄像头被拖到 18.5 fps）；GL 先问
   `wantsFrame()`，不要的帧连 `glReadPixels` 都省掉。
-- 照片默认 800 万（可选 1300 万 / 预览尺寸），预览会停约 5–6 s；录像中只存预览尺寸。
+- 照片默认 800 万（可选 1300 万 / 预览尺寸），预览会停约 6–7 s；录像中只存预览尺寸。
 - 另有测光、防频闪和「复位眼镜」（摄像头卡死时用，约 5 s，不用拔线）。
 - 换档规则、卡死条件、和原厂的对照见 [vendor-camera-pipeline.md §5–6](vendor-camera-pipeline.md)。
 - 实测数据见 [vendor-camera-pipeline.md §3](vendor-camera-pipeline.md)。
