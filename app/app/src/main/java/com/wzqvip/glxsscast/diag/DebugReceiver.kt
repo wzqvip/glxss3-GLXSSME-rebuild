@@ -62,7 +62,16 @@ class DebugReceiver : BroadcastReceiver() {
                     Log.i(TAG, ExpHarness.flashBoot(app, intent.getStringExtra("img")))
                 }
                 "g26_boot" -> bg("ExpG26") { Log.i(TAG, "G26 " + G26Probe.arm(app, "g26.img")) }
+                "g26_arm" -> Log.i(TAG, "G26 " + G26Probe.arm(app, "g26.img", reset = false))
                 "g26_version" -> bg("ExpG26") { G26Probe.version(app).lines().forEach { Log.i(TAG, "G26 $it") } }
+                // --es model qr.bin [--es frame in.bin] [--ei src 1] [--ei pre 2] [--ez keep true] [--ei n 1]
+                "g26_infer" -> bg("ExpG26") {
+                    G26Probe.infer(
+                        app, intent.getStringExtra("model") ?: "qr.bin", intent.getStringExtra("frame"),
+                        intent.getIntExtra("src", 0).takeIf { it > 0 }, intent.getIntExtra("pre", 0).takeIf { it > 0 },
+                        intent.getBooleanExtra("keep", false), intent.getIntExtra("n", 1)
+                    ) { Log.i(TAG, "G26 $it") }
+                }
                 "g26_reboot" -> bg("ExpG26") { G26Probe.reboot(app).lines().forEach { Log.i(TAG, "G26 $it") } }
                 "system_reset" -> bg("ExpReset") { Log.i(TAG, ExpHarness.systemReset(app)) }
                 "bright", "mode", "screen", "roll", "autobright", "led", "status" -> {

@@ -1,0 +1,42 @@
+package com.wzqvip.glxsscast.ai
+
+import com.wzqvip.glxsscast.diag.G26Probe
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class G26AiTest {
+    @Test fun parserHandlesSplitsAndGarbage() {
+        val a = G26Probe.packet(0x0A, byteArrayOf(1, 4, 9))
+        val b = G26Probe.packet(2, ByteArray(700) { it.toByte() })
+        val all = byteArrayOf(0x0D, 0x0A, 5) + a + b
+        val got = ArrayList<G26Ai.Packet>()
+        val p = G26Ai.Parser { got += it }
+        all.toList().chunked(7).forEach { p.feed(it.toByteArray(), it.size) }
+        assertEquals(listOf(0x0A, 2), got.map { it.cmd })
+        assertArrayEquals(byteArrayOf(1, 4, 9), got[0].data)
+        assertEquals(700, got[1].data.size)
+    }
+
+    @Test fun paramOffsets() {
+        val p = G26Ai.params(1, 2, 2, 5, 60, intArrayOf(1280, 720, 1), intArrayOf(320, 321, 4), floatArrayOf(1f, 2f, 3f, 4f))
+        assertEquals(178, p.size)
+        val b = ByteBuffer.wrap(p, 2, 176).slice().order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(listOf(1, 1, 2, 2, 5, 60, 0), (0..6).map { b.get(it).toInt() })
+        assertEquals(1280, b.getShort(7).toInt())
+        assertEquals(1, b.getInt(0x0B))
+        assertEquals(321, b.getShort(0x11).toInt())
+        assertEquals(4, b.getInt(0x13))
+        assertEquals(1f, b.getFloat(0x17), 0f)
+        assertEquals(4f, b.getFloat(0x23), 0f)
+    }
+
+    @Test fun halfFloats() {
+        assertEquals(1f, G26Ai.half(0x3C00), 0f)
+        assertEquals(-2f, G26Ai.half(0xC000), 0f)
+        assertEquals(65504f, G26Ai.half(0x7BFF), 0f)
+        assertEquals(5.9604645e-8f, G26Ai.half(1), 0f)
+    }
+}

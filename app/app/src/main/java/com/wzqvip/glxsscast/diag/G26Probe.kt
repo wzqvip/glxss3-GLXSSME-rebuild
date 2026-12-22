@@ -14,7 +14,7 @@ import java.nio.ByteOrder
 /**
  * G26 固件试启动（仅调试命令用，协议见 docs/npu-research.md §4.2）。
  *
- * 只发两个命令：2 = 读版本，1 = 重启回引导模式。
+ * 命令：2 = 读版本，1 = 重启回引导模式，0x0A = AI。
  * **不要发 6 / 0x16**：那是写序列号 / 工厂号，会写 EEPROM。
  */
 object G26Probe {
@@ -25,10 +25,11 @@ object G26Probe {
     /** 下一次进引导模式时改灌这个镜像；只生效一次，之后照常灌 G25 */
     @Volatile private var armed: File? = null
 
-    fun arm(ctx: Context, name: String): String {
+    fun arm(ctx: Context, name: String, reset: Boolean = true): String {
         val f = File(ctx.filesDir, name)
         if (!f.isFile) return "找不到 ${f.path}"
         armed = f
+        if (!reset) return "已准备 ${f.name}"
         return "已准备 ${f.name}（${f.length()} B），" + ExpHarness.systemReset(ctx)
     }
 
@@ -42,6 +43,41 @@ object G26Probe {
     fun version(ctx: Context): String = exchange(ctx, CMD_VERSION, ByteArray(260), true)
 
     fun reboot(ctx: Context): String = exchange(ctx, CMD_REBOOT, ByteArray(4), false)
+
+    /**
+     * 上传 [model]（files/ 下），启动，可选送 [frame]，把前 [count] 个结果原样写到 files/ai_N.bin。
+     */
+    fun infer(ctx: Context, model: String, frame: String?, src: Int?, pre: Int?, keep: Boolean, count: Int, log: (String) -> Unit) {
+        val ai = com.wzqvip.glxsscast.ai.G26Ai.open(ctx) ?: return log("打不开 G26（或等待授权）")
+        val id = 1
+        fun hex(d: ByteArray?) = d?.take(24)?.joinToString("") { "%02x".format(it) } ?: "超时"
+        ai.use {
+            if (src == 2) {
+                val c = java.util.concurrent.atomic.AtomicInteger()
+                val ok = ai.startVideo { d, o ->
+                    if (c.incrementAndGet() == 30) File(ctx.filesDir, "ai_frame.yuv").writeBytes(d.copyOfRange(o, o + com.wzqvip.glxsscast.ai.G26Ai.FRAME_BYTES))
+                }
+                Thread.sleep(3000)
+                log("视频 ok=$ok 3 秒 ${c.get()} 帧，丢 ${ai.videoDropped}")
+            }
+            val body = com.wzqvip.glxsscast.ai.G26Ai.loadBody(File(ctx.filesDir, model).readBytes(), src, pre, keep)
+            var t = System.nanoTime()
+            fun ms() = ((System.nanoTime() - t) / 1000000).also { t = System.nanoTime() }
+            log("上传 ${body.size} B ok=${ai.send(id, com.wzqvip.glxsscast.ai.G26Ai.LOAD, body)} ${ms()} ms")
+            log("上传回包 ${hex(ai.await(id, com.wzqvip.glxsscast.ai.G26Ai.LOAD, 8000))} ${ms()} ms")
+            log("启动 ok=${ai.send(id, com.wzqvip.glxsscast.ai.G26Ai.START)}")
+            log("启动回包 ${hex(ai.await(id, com.wzqvip.glxsscast.ai.G26Ai.START, 4000))} ${ms()} ms")
+            val fr = frame?.let { File(ctx.filesDir, it).readBytes() }
+            for (k in 0 until count) {
+                if (fr != null) log("送图 ${fr.size} B ok=${ai.send(id, com.wzqvip.glxsscast.ai.G26Ai.FRAME, fr)} ${ms()} ms")
+                val r = ai.await(id, com.wzqvip.glxsscast.ai.G26Ai.RESULT, 6000)
+                log("结果 $k ${r?.size} B ${hex(r)} ${ms()} ms")
+                if (r == null) break
+                if (k < 3) File(ctx.filesDir, "ai_$k.bin").writeBytes(r)
+            }
+            log("停止 ok=${ai.send(id, com.wzqvip.glxsscast.ai.G26Ai.STOP)} ${hex(ai.await(id, com.wzqvip.glxsscast.ai.G26Ai.STOP, 3000))}")
+        }
+    }
 
     internal fun packet(cmd: Int, data: ByteArray): ByteArray {
         val crc = crc16(data, maxOf(0, data.size - 1024))
