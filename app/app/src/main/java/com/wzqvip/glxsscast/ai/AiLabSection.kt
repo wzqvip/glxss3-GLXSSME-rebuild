@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.wzqvip.glxsscast.record.RecordSource
 import com.wzqvip.glxsscast.uvc.ChoiceRow
 import java.io.File
 
@@ -73,10 +74,16 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         ChoiceRow("眼镜", listOf("画面+标记", "只有标记", "关"), AiLab.screen) { AiLab.screen = it }
         AiLab.preview?.let {
             Image(it.asImageBitmap(), "眼镜摄像头画面", Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TapeButton(RecordSource.AI_SCREEN, Modifier.weight(1f))
+                TapeButton(RecordSource.AI_CAMERA, Modifier.weight(1f))
+            }
+            Text("录屏：摄像头画面加识别标记。录制摄像头：只有画面。可以同时录，都带声音，存到相册的「GLXSS3」。", style = small)
         }
     } else if (AiLab.leftover(ctx)) {
         OutlinedButton(onClick = { AiLab.restoreNormal(ctx) }, modifier = Modifier.fillMaxWidth()) { Text("恢复普通固件") }
     }
+    if (AiTape.note.isNotEmpty()) Text(AiTape.note, style = small)
     if (AiLab.info.isNotEmpty()) Text(AiLab.info, style = small)
     for (t in AiLab.results) {
         val url = AiLab.link(t)
@@ -121,6 +128,15 @@ fun AiLabSection(usbOpen: Boolean, openCamera: () -> Unit, camera: () -> com.wzq
         for (m in miss) OutlinedButton(
             onClick = { target = m; pick.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()
         ) { Text(if (m == AiLab.FW) "导入 G26 固件（.img）" else "导入 QRScanner.bin") }
+    }
+}
+
+@Composable
+private fun TapeButton(src: RecordSource, modifier: Modifier) {
+    val ctx = LocalContext.current
+    val s = AiTape.seconds[src]
+    Button(onClick = { AiTape.toggle(ctx, src) }, enabled = AiTape.busy[src] != true, modifier = modifier) {
+        Text(if (s != null) "■ 停止 %d:%02d".format(s / 60, s % 60) else "● ${src.label}")
     }
 }
 

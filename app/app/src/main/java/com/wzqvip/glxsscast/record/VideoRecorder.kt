@@ -25,7 +25,13 @@ import kotlin.math.min
 /** 录像源 */
 enum class RecordSource(val label: String, val prefix: String) {
     CAST("投屏画面", "cast"),
-    UVC("UVC 画面", "uvc")
+    UVC("UVC 画面", "uvc"),
+    /** AI 固件：摄像头画面 + 识别标记（[VideoRecorder.claimYuv]，I420 输入） */
+    AI_SCREEN("录屏", "ai_screen"),
+    /** AI 固件：纯摄像头画面 */
+    AI_CAMERA("录制摄像头", "ai_camera");
+
+    val yuv get() = this == AI_SCREEN || this == AI_CAMERA
 }
 
 /**
@@ -59,6 +65,20 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         private const val QUEUE_DEPTH = 3
         /** 池化 RGBA 帧缓冲个数（队列 + 正在编码的 + 备用） */
         private const val POOL_SIZE = 5
+        /** 自动分段：MP4 索引在结尾才写，意外断电最多丢一段 */
+        const val SEGMENT_MS = 30 * 60 * 1000L
+
+        /** 现在不适合（继续）录像的原因；可以录时返回 null */
+        fun stopReason(ctx: Context): String? {
+            val free = ctx.getExternalFilesDir(null)?.usableSpace ?: Long.MAX_VALUE
+            val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as android.os.BatteryManager
+            val level = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            return when {
+                free < 500L * 1024 * 1024 -> "存储空间不足 500 MB"
+                level in 1..5 && !bm.isCharging -> "电量过低（$level%）"
+                else -> null
+            }
+        }
     }
 
     // ---- 对外状态（UI / 压力测试轮询）----
@@ -133,7 +153,14 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
 
     private enum class Kind { NONE, IMAGE, NV12, I420 }
 
-    private class Frame(val data: ByteArray, val ptsUs: Long)
+    private open class Frame(val data: ByteArray, val ptsUs: Long)
+
+    /** 一帧 I420；[paint] 在录像线程里、编码前执行 */
+    class YuvFrame internal constructor(val owner: VideoRecorder, internal val data: ByteArray, internal val ptsUs: Long) {
+        var paint: ((ByteArray) -> Unit)? = null
+    }
+
+    private class Painted(f: YuvFrame) : Frame(f.data, f.ptsUs) { val paint = f.paint }
 
     private class EncoderSetup(
         val codec: MediaCodec,
@@ -200,6 +227,23 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         if (!queue.offer(Frame(buf, nowUs()))) {
             framesDropped++
             recycle(buf)
+        }
+    }
+
+    /** 拷贝一帧 I420（full range），时间戳取现在；没在录或编码跟不上时返回 null */
+    fun claimYuv(i420: ByteArray): YuvFrame? {
+        if (!isRecording || !source.yuv) return null
+        val size = width * height * 3 / 2
+        val buf = if (i420.size >= size) obtainBuffer(size) else null
+        if (buf == null) { framesDropped++; return null }
+        System.arraycopy(i420, 0, buf, 0, size)
+        return YuvFrame(this, buf, nowUs())
+    }
+
+    fun offerYuv(f: YuvFrame) {
+        if (!isRecording || !queue.offer(Painted(f))) {
+            framesDropped++
+            recycle(f.data)
         }
     }
 
@@ -277,7 +321,7 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         queue.clear()
         synchronized(freeLock) {
             freeBuffers.clear()
-            if (surfaceSink == null) repeat(POOL_SIZE) { freeBuffers.add(ByteArray(w * h * 4)) }
+            if (surfaceSink == null) repeat(POOL_SIZE) { freeBuffers.add(ByteArray(if (src.yuv) w * h * 3 / 2 else w * h * 4)) }
         }
 
         val latch = CountDownLatch(1)
@@ -490,7 +534,12 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         }
         var filled = false
         try {
-            filled = fillInput(codec, idx, frame.data)
+            if (frame is Painted) {
+                frame.paint?.invoke(frame.data)
+                Yuv420.limit(frame.data, width, height)
+                System.arraycopy(frame.data, 0, yuvBuf, 0, yuvBuf.size)
+            } else Rgba2Yuv.i420(frame.data, width, height, yuvBuf)
+            filled = fillInput(codec, idx)
         } catch (t: Throwable) {
             Log.w(TAG, "fillInput failed", t)
         }
@@ -581,7 +630,8 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         for (cf in candidates) {
             var codec: MediaCodec? = null
             try {
-                codec = MediaCodec.createEncoderByType(MIME)
+                val name = if (source.yuv) pickSurfaceEncoderName() else null
+                codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MIME)
                 val caps = codec.codecInfo.getCapabilitiesForType(MIME)
                 if (!caps.colorFormats.contains(cf)) {
                     codec.release()
@@ -594,13 +644,19 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
                     Log.w(TAG, startError)
                     return null
                 }
-                val bitrate = DESIRED_BITRATE
+                val bitrate = (if (source.yuv) HD_BITRATE else DESIRED_BITRATE)
                     .coerceIn(vc.bitrateRange.lower, vc.bitrateRange.upper)
                 val fmt = MediaFormat.createVideoFormat(MIME, width, height).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, cf)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL)
+                    if (source.yuv) {
+                        // 720p 不标明的话，播放器会按 BT.709 解释，颜色偏
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
                 }
                 codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 codec.start()
@@ -685,9 +741,8 @@ class VideoRecorder(private val ctx: Context) : CastFrameTap, UvcFrameTap {
         }
     }
 
-    /** 把 RGBA 帧写进 input buffer（Image 路径按系统给的 stride 写，最稳） */
-    private fun fillInput(codec: MediaCodec, idx: Int, rgba: ByteArray): Boolean {
-        Rgba2Yuv.i420(rgba, width, height, yuvBuf)
+    /** 把 yuvBuf 写进 input buffer（Image 路径按系统给的 stride 写，最稳） */
+    private fun fillInput(codec: MediaCodec, idx: Int): Boolean {
         when (kind) {
             Kind.IMAGE -> {
                 val img: Image = codec.getInputImage(idx) ?: run {

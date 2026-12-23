@@ -119,8 +119,6 @@ class MainActivity : ComponentActivity() {
         private const val CAMERA_FRAME_WAIT_MS = 2800L
         private val TABS = listOf("投屏", "摄像头", "眼镜", "高级")
         private val FOV_LABELS = listOf("1.0×", "1.5×", "2.0×")
-        /** 录像自动分段（同原厂 13 Mbps 档） */
-        private const val REC_SEGMENT_MS = 30 * 60 * 1000L
     }
 
     private lateinit var usb: UsbLink
@@ -2447,14 +2445,7 @@ class MainActivity : ComponentActivity() {
             while (recorder.isRecording) {
                 delay(2000)
                 if (!recorder.isRecording) break
-                val free = getExternalFilesDir(null)?.usableSpace ?: Long.MAX_VALUE
-                val bm = getSystemService(BATTERY_SERVICE) as android.os.BatteryManager
-                val level = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                val why = when {
-                    free < 500L * 1024 * 1024 -> "存储空间不足 500 MB"
-                    level in 1..5 && !bm.isCharging -> "电量过低（$level%）"
-                    else -> null
-                }
+                val why = VideoRecorder.stopReason(this@MainActivity)
                 if (why != null) {
                     Oplog.logf("REC", "自动停止：%s", why)
                     stopRecording()
@@ -2462,7 +2453,7 @@ class MainActivity : ComponentActivity() {
                     showHudNotice(why, 5000)
                     break
                 }
-                if (recorder.elapsedMs >= REC_SEGMENT_MS) {
+                if (recorder.elapsedMs >= VideoRecorder.SEGMENT_MS) {
                     Oplog.log("REC", "自动分段")
                     stopRecording()
                     startRecording(src)
@@ -3034,7 +3025,7 @@ class MainActivity : ComponentActivity() {
         ) { Text(if (casting) "停止投屏" else "开始投屏（整个屏幕）") }
         if (casting) {
             Note(castInfo)
-            val rec = recorder.isRecording && recorder.source == RecordSource.CAST
+            val rec = recInfo.isNotEmpty() && recorder.isRecording && recorder.source == RecordSource.CAST
             OutlinedButton(
                 onClick = {
                     when {
@@ -3265,7 +3256,8 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        val recUvc = recorder.isRecording && recorder.source == RecordSource.UVC
+        // 读一次 recInfo：recorder 自己的状态变了不会触发重组
+        val recUvc = recInfo.isNotEmpty() && recorder.isRecording && recorder.source == RecordSource.UVC
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)

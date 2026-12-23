@@ -222,6 +222,7 @@ object AiLab {
         )
         threads.forEach { it.isDaemon = true; it.start() }
         try { loop(app, ai, cam, glass, follower) } finally {
+            AiTape.finish()
             alive.set(false)
             threads.forEach { it.join(1500) }
             glass.off()
@@ -260,13 +261,15 @@ object AiLab {
         var since = android.os.SystemClock.uptimeMillis()
         while (alive.get()) {
             var gray: Gray? = null
-            val t = cam.take(500, seen) { gray = Gray.of(it) }
+            var tape = emptyList<com.wzqvip.glxsscast.record.VideoRecorder.YuvFrame>()
+            val t = cam.take(500, seen) { gray = Gray.of(it); tape = AiTape.grab(it) }
             if (t == 0L) continue
             seen = t
             val t0 = System.nanoTime()
             follower.video(gray!!, t)
             flow += System.nanoTime() - t0
             glass.draw(follower.now(if (screen == SCREEN_CAMERA) LEAD else LEAD * 2))
+            if (tape.isNotEmpty()) AiTape.commit(tape, follower.now(0f))
             val now = android.os.SystemClock.uptimeMillis()
             late += now - t
             n++
@@ -521,7 +524,7 @@ object AiLab {
     }
 
     /** 每个线程各用一支笔 */
-    private fun pen() = Paint().apply { color = Color.GREEN; strokeWidth = 3f; textSize = 26f; isAntiAlias = true }
+    internal fun pen() = Paint().apply { color = Color.GREEN; strokeWidth = 3f; textSize = 26f; isAntiAlias = true }
 
     /** I420 隔点取样成 640×360；[center] 时改取正中 640×360，不缩小 */
     private fun picture(f: ByteArray, center: Boolean = false): Bitmap {
@@ -546,7 +549,7 @@ object AiLab {
     }
 
     /** 返回画到的行范围（上、下） */
-    private fun drawMarks(c: Canvas, marks: List<Mark>, w: Int, h: Int, top: Int, pen: Paint): Pair<Int, Int> {
+    internal fun drawMarks(c: Canvas, marks: List<Mark>, w: Int, h: Int, top: Int, pen: Paint): Pair<Int, Int> {
         var lo = Float.MAX_VALUE
         var hi = 0f
         fun used(a: Float, b: Float) { lo = minOf(lo, a - 8); hi = maxOf(hi, b + 8) }
