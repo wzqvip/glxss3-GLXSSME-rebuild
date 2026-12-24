@@ -343,6 +343,25 @@ class MainActivity : ComponentActivity() {
     /** 正在申请的授权是不是给 AA 投屏的 */
     private var pendingSingleApp = false
 
+    private var photoGps by mutableStateOf(true)
+    private var gpsGranted by mutableStateOf(false)
+    private val gpsPermission = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        gpsGranted = com.wzqvip.glxsscast.media.PhotoLocation.granted(this)
+        if (!gpsGranted) {
+            switchPhotoGps(false)
+            status = "没有定位权限，照片不写坐标。要用的话在系统设置里给 App 定位权限"
+        }
+    }
+
+    private fun switchPhotoGps(on: Boolean) {
+        photoGps = on
+        prefs.photoGps = on
+        gpsGranted = com.wzqvip.glxsscast.media.PhotoLocation.granted(this)
+        if (on && !gpsGranted) gpsPermission.launch(com.wzqvip.glxsscast.media.PhotoLocation.PERMISSIONS)
+    }
+
     private val mpLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -597,6 +616,8 @@ class MainActivity : ComponentActivity() {
         debugIntents = prefs.debugIntents
         hidClickAction = HidAction.from(prefs.hidClickAction)
         hidLongAction = HidAction.from(prefs.hidLongAction)
+        photoGps = prefs.photoGps
+        gpsGranted = com.wzqvip.glxsscast.media.PhotoLocation.granted(this)
         camClickAction = HidAction.from(prefs.camClickAction)
         camLongAction = HidAction.from(prefs.camLongAction)
         if (prefs.dlnaOn) runCatching { com.wzqvip.glxsscast.dlna.DlnaService.start(this) }
@@ -718,6 +739,19 @@ class MainActivity : ComponentActivity() {
                 "fn_click" -> handleHidEvent(HidSensor.Event.Click(0))
                 "fn_long" -> handleHidEvent(HidSensor.Event.LongPress(0))
                 "photo" -> takePhoto()
+                "gps_on" -> switchPhotoGps(true)
+                // 不接眼镜也能测：定位后存一张灰图，走同一套写坐标的代码
+                "gps_photo" -> launchSafe {
+                    val gps = com.wzqvip.glxsscast.media.PhotoLocation
+                    gps.start(applicationContext)
+                    var n = 0
+                    while (gps.current() == null && n++ < 60) delay(500)
+                    val bmp = android.graphics.Bitmap.createBitmap(64, 48, android.graphics.Bitmap.Config.ARGB_8888)
+                    val s = withContext(Dispatchers.IO) { GallerySaver.savePhoto(this@MainActivity, bmp, false, gps.current()) }
+                    bmp.recycle()
+                    if (!showUvc) gps.stop(applicationContext)
+                    status = "测试图 ${if (gps.current() != null) "有坐标" else "没定到位"}：${s?.label}"
+                }
                 "record_uvc" -> startRecording(RecordSource.UVC)
                 "glasses_off" -> setUvcGlasses(activeUvc, GLASSES_OFF)
                 "glasses_hud" -> setUvcGlasses(activeUvc, GLASSES_HUD)
@@ -2532,9 +2566,11 @@ class MainActivity : ComponentActivity() {
             try {
                 var hiresFailed = false
                 val saved = withContext(Dispatchers.IO) {
+                    // 坐标只在开关开着时写
+                    val loc = if (photoGps) com.wzqvip.glxsscast.media.PhotoLocation.current() else null
                     val save = { bmp: android.graphics.Bitmap ->
                         try {
-                            GallerySaver.savePhoto(this@MainActivity, bmp, uvcFlip180)?.let { it to "${bmp.width}×${bmp.height}" }
+                            GallerySaver.savePhoto(this@MainActivity, bmp, uvcFlip180, loc)?.let { it to "${bmp.width}×${bmp.height}" }
                         } finally {
                             bmp.recycle()
                         }
@@ -2861,7 +2897,7 @@ class MainActivity : ComponentActivity() {
             if (showUvc) CameraHost()
             val scrolls = List(TABS.size) { rememberScrollState() }
             Scaffold(
-                topBar = { TopAppBar(title = { Text("GLXSS3 Cast 0.1.8 Dev") }) }
+                topBar = { TopAppBar(title = { Text("GLXSS3 Cast " + BuildConfig.VERSION_NAME) }) }
             ) { pad ->
                 Column(Modifier.padding(pad).fillMaxSize()) {
                     Row(
@@ -2983,6 +3019,12 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun CameraHost() {
         val cam = com.wzqvip.glxsscast.uvc.rememberUvcCamera()
+        // 摄像头开着才定位；第一次会弹权限，拒绝就关掉这个功能
+        androidx.compose.runtime.LaunchedEffect(Unit) { if (photoGps && !gpsGranted) switchPhotoGps(true) }
+        DisposableEffect(photoGps, gpsGranted) {
+            if (photoGps && gpsGranted) com.wzqvip.glxsscast.media.PhotoLocation.start(this@MainActivity.applicationContext)
+            onDispose { com.wzqvip.glxsscast.media.PhotoLocation.stop(this@MainActivity.applicationContext) }
+        }
     // 录像 / 压力测试要直接挂到这台相机上（预览监听器不受影响）
         DisposableEffect(cam) {
             activeUvc = cam
@@ -3366,6 +3408,25 @@ class MainActivity : ComponentActivity() {
             prefs.uvcPhotoWidth = uvcPhotoWidth
         }
         Note(if (uvcPhotoWidth == 0) "快拍：立刻存当前画面，不停顿，清晰度同预览" else "高清：眼镜要切换拍照档位，按下后拿稳约 2 秒，看到「拍好了」就能动")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("照片写入 GPS 坐标")
+                val loc by androidx.compose.runtime.produceState<android.location.Location?>(null) {
+                    while (true) {
+                        value = com.wzqvip.glxsscast.media.PhotoLocation.current()
+                        delay(1000)
+                    }
+                }
+                Note(
+                    when {
+                        !photoGps -> "关：照片里没有位置信息"
+                        loc == null -> "正在定位…定到之前拍的照片没有坐标"
+                        else -> "已定位，误差约 ${loc!!.accuracy.toInt()} 米。把照片原图发给别人会带上位置"
+                    }
+                )
+            }
+            Switch(checked = photoGps, onCheckedChange = { switchPhotoGps(it) })
+        }
     // ---- 分辨率/格式下拉（来自设备描述符） ----
         val selLabel = uvcSelected?.label
             ?: if (uvcOptions.isEmpty()) "格式/分辨率：未枚举" else "格式/分辨率：自动"

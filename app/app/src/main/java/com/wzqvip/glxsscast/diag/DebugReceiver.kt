@@ -163,7 +163,7 @@ class DebugReceiver : BroadcastReceiver() {
                 )
                 "ctrl_poll_stop" -> ExpHarness.stopCtrlPoll()
                 // 需要 Activity 的命令（投屏授权 / 录像 / HID UI / 状态）
-                "fn_click", "fn_long", "photo", "record_uvc", "glasses_off", "glasses_hud", "glasses_cam",
+                "fn_click", "fn_long", "photo", "gps_on", "gps_photo", "record_uvc", "glasses_off", "glasses_hud", "glasses_cam",
                 "cast", "record_start", "record_stop", "hid_start", "hid_stop", "status",
                 "fsr_estimate", "level_calib", "sensor_attr" -> {
                     val i = Intent(app, MainActivity::class.java).apply {

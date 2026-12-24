@@ -41,7 +41,7 @@ object GallerySaver {
      * 照片：JPEG（q=95）。[flip180] 与预览的「翻转 180°」一致，存下来的就是屏幕上看到的方向。
      * 不 recycle [bitmap]（调用方负责）。
      */
-    fun savePhoto(ctx: Context, bitmap: Bitmap, flip180: Boolean): Saved? {
+    fun savePhoto(ctx: Context, bitmap: Bitmap, flip180: Boolean, location: android.location.Location? = null): Saved? {
         val out = if (flip180) rotate180(bitmap) else bitmap
         try {
             val name = newName("jpg")
@@ -57,7 +57,7 @@ object GallerySaver {
                 }
                 val uri = insertAndWrite(
                     ctx, MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                    values, MediaStore.Images.Media.IS_PENDING, ::writeExif
+                    values, MediaStore.Images.Media.IS_PENDING, { c, u -> writeExif(c, u, location) }
                 ) { os -> out.compress(Bitmap.CompressFormat.JPEG, 95, os) } ?: return null
                 val size = sizeOf(ctx, uri)
                 Oplog.logf("MEDIA", "photo → DCIM/%s/%s (%d B)", ALBUM, name, size)
@@ -142,8 +142,8 @@ object GallerySaver {
         }
     }
 
-    /** 写拍摄时间：没有的话相册按时间排序会把照片放错位置 */
-    private fun writeExif(ctx: Context, uri: Uri) {
+    /** 写拍摄时间（没有的话相册按时间排序会放错位置）和 GPS 坐标 */
+    private fun writeExif(ctx: Context, uri: Uri, location: android.location.Location?) {
         try {
             ctx.contentResolver.openFileDescriptor(uri, "rw")?.use {
                 val exif = android.media.ExifInterface(it.fileDescriptor)
@@ -153,10 +153,22 @@ object GallerySaver {
                 exif.setAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL, time)
                 exif.setAttribute("OffsetTimeOriginal", SimpleDateFormat("XXX", Locale.US).format(now))
                 exif.setAttribute(android.media.ExifInterface.TAG_MODEL, "GLXSS3")
+                location?.let { l -> writeGps(exif, l) }
                 exif.saveAttributes()
             }
         } catch (t: Throwable) {
-            Oplog.logf("MEDIA", "写拍摄时间失败 %s: %s", t.javaClass.simpleName, t.message)
+            Oplog.logf("MEDIA", "写照片信息失败 %s: %s", t.javaClass.simpleName, t.message)
+        }
+    }
+
+    private fun writeGps(exif: android.media.ExifInterface, l: android.location.Location) {
+        exif.setAttribute("GPSLatitude", PhotoLocation.dms(l.latitude))
+        exif.setAttribute("GPSLatitudeRef", if (l.latitude >= 0) "N" else "S")
+        exif.setAttribute("GPSLongitude", PhotoLocation.dms(l.longitude))
+        exif.setAttribute("GPSLongitudeRef", if (l.longitude >= 0) "E" else "W")
+        if (l.hasAltitude()) {
+            exif.setAttribute("GPSAltitude", "${Math.round(Math.abs(l.altitude) * 100)}/100")
+            exif.setAttribute("GPSAltitudeRef", if (l.altitude >= 0) "0" else "1")
         }
     }
 

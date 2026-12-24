@@ -87,7 +87,7 @@ com.wzqvip.glxsscast
 
 | 功能 | 保存位置 | 实现 |
 |---|---|---|
-| 拍照 | 相册 `DCIM/GLXSS3/GLXSS3_yyyyMMdd_HHmmss_SSS.jpg`（JPEG q95，EXIF 带拍摄时间） | `UvcCamera.snapshotBitmap()` 锁内复制 → `media/GallerySaver.savePhoto()` |
+| 拍照 | 相册 `DCIM/GLXSS3/GLXSS3_yyyyMMdd_HHmmss_SSS.jpg`（JPEG q95，EXIF 带拍摄时间和 GPS 坐标；坐标可在「摄像头」页关掉，摄像头开着才定位，超过 5 分钟的旧位置不写。不接眼镜测试：`--es cmd gps_photo`） | `UvcCamera.snapshotBitmap()` 锁内复制 → `media/GallerySaver.savePhoto()` |
 | 录像 | 相册 `DCIM/GLXSS3/…mp4`（H.264 + AAC） | `VideoRecorder` 录到私有目录 → 结束后 `GallerySaver.publishVideo()` 拷进 MediaStore 并删私有副本 |
 
 - **声音**：`record/AudioCapture.kt` 用 `AudioRecord` 录眼镜麦克风（`setPreferredDevice` 到 USB 麦克风），

@@ -209,6 +209,11 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getString("mic_pick", null) ?: "mix"
         set(v) { sp.edit().putString("mic_pick", v).apply() }
 
+    /** 照片写入 GPS 坐标 */
+    var photoGps: Boolean
+        get() = sp.getBoolean("photo_gps", true)
+        set(v) { sp.edit().putBoolean("photo_gps", v).apply() }
+
     /** 摄像头开着时的 Fn 绑定 */
     var camClickAction: String
         get() = sp.getString("cam_click_action", null) ?: "snapshot"
